@@ -45,7 +45,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Cross-compile npm targets
+      - name: Cross-compile supported platforms
         run: |
           set -euo pipefail
           out="$(mktemp -d)"
@@ -54,32 +54,3 @@ jobs:
             arch="${target#*/}"
             GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$out/v-$os-$arch" .
           done
-
-  npm-package:
-    name: npm package checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: Prepare environment
-        uses: ./.github/actions/prepare
-
-      - name: Check JavaScript syntax
-        run: pnpm check:js
-
-      - name: Test the npm launcher
-        run: pnpm test:node
-
-      - name: Verify the npm package contents
-        run: pnpm check:package
-
-      - name: Smoke test the installed npm launcher
-        run: pnpm smoke:package

@@ -8,12 +8,6 @@ Run `v` at a shell prompt to open two independent shells side by side in the cur
 
 ## Install
 
-With npm on macOS or Linux, run:
-
-```sh
-npm install -g @laststance/v
-```
-
 With Go 1.26 or later, run:
 
 ```sh
