@@ -12,6 +12,9 @@ import (
 	"golang.org/x/term"
 )
 
+const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
+const terminalExit = "\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+
 const usage = `v — side-by-side shells
 
 Run v in a terminal to open two shells in the current directory.
@@ -67,8 +70,9 @@ func run() error {
 		return err
 	}
 	defer term.Restore(in, saved)
-	defer fmt.Fprint(os.Stdout, "\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?1049l")
-	if _, err := io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[2J"); err != nil {
+	defer fmt.Fprint(os.Stdout, terminalExit)
+	// v writes every cell itself; keep the host terminal from wrapping a full-width row.
+	if _, err := io.WriteString(os.Stdout, terminalEnter); err != nil {
 		return err
 	}
 	defer m.shutdown()
