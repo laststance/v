@@ -80,3 +80,6 @@ jobs:
 
       - name: Verify the npm package contents
         run: pnpm check:package
+
+      - name: Smoke test the installed npm launcher
+        run: pnpm smoke:package

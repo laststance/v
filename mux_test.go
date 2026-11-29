@@ -87,6 +87,7 @@ func TestRepeatedSplitsLeaveOneCtrlGFooterOnTheBottomRow(t *testing.T) {
 	}
 	outer := vt.NewEmulator(100, 8)
 	defer outer.Close()
+	outer.Write([]byte(terminalEnter))
 	draw := func() {
 		t.Helper()
 		var output bytes.Buffer
@@ -104,12 +105,35 @@ func TestRepeatedSplitsLeaveOneCtrlGFooterOnTheBottomRow(t *testing.T) {
 	}
 
 	// Assert
-	bottom := strings.Split(outer.String(), "\n")[7]
-	if got := strings.Count(bottom, "Ctrl+G"); got != 1 {
-		t.Errorf("bottom row contains Ctrl+G %d times, want 1: %q", got, bottom)
+	screen := outer.String()
+	bottom := strings.Split(screen, "\n")[7]
+	if got := strings.Count(screen, "Ctrl+G"); got != 1 {
+		t.Errorf("screen contains Ctrl+G %d times, want 1: %q", got, screen)
+	}
+	if !strings.Contains(bottom, "Ctrl+G") {
+		t.Errorf("bottom row does not contain the remaining Ctrl+G footer: %q", bottom)
 	}
 	if strings.Contains(bottom, "for keys") {
 		t.Errorf("bottom row contains the removed resting hint: %q", bottom)
+	}
+}
+
+func TestTerminalEnterDisablesHostAutowrap(t *testing.T) {
+	// Arrange
+	outer := vt.NewEmulator(10, 3)
+	defer outer.Close()
+	outer.Write([]byte(terminalEnter))
+
+	// Act: write one more cell than the host width.
+	outer.Write([]byte("12345678901"))
+
+	// Assert: autowrap stays off, so the eleventh cell replaces the last cell instead of wrapping.
+	rows := strings.Split(outer.String(), "\n")
+	if got := rows[0]; got != "1234567891" {
+		t.Errorf("first row displays %q, want %q", got, "1234567891")
+	}
+	if got := rows[1]; got != "" {
+		t.Errorf("second row displays %q, want no wrapped cell", got)
 	}
 }
 

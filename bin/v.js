@@ -43,11 +43,20 @@ export async function run(argv = process.argv) {
   }
   return new Promise((resolve) => {
     const child = spawn(binary, argv.slice(2), { stdio: 'inherit' })
+    const forwarders = new Map(
+      ['SIGTERM', 'SIGINT', 'SIGHUP'].map((signal) => [signal, () => child.kill(signal)]),
+    )
+    const removeForwarders = () => {
+      for (const [signal, forwarder] of forwarders) process.off(signal, forwarder)
+    }
+    for (const [signal, forwarder] of forwarders) process.on(signal, forwarder)
     child.on('error', (error) => {
+      removeForwarders()
       console.error(`v could not start: ${error.message}`)
       resolve(1)
     })
     child.on('exit', (code) => {
+      removeForwarders()
       resolve(code ?? 1)
     })
   })
