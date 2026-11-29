@@ -125,12 +125,12 @@ func TestTerminalEnterDisablesHostAutowrap(t *testing.T) {
 	outer.Write([]byte(terminalEnter))
 
 	// Act: write one more cell than the host width.
-	outer.Write([]byte("12345678901"))
+	outer.Write([]byte("abcdefghijk"))
 
 	// Assert: autowrap stays off, so the eleventh cell replaces the last cell instead of wrapping.
 	rows := strings.Split(outer.String(), "\n")
-	if got := rows[0]; got != "1234567891" {
-		t.Errorf("first row displays %q, want %q", got, "1234567891")
+	if got := rows[0]; got != "abcdefghik" {
+		t.Errorf("first row displays %q, want %q", got, "abcdefghik")
 	}
 	if got := rows[1]; got != "" {
 		t.Errorf("second row displays %q, want no wrapped cell", got)
