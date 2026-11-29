@@ -8,7 +8,13 @@ Run `v` at a shell prompt to open two independent shells side by side in the cur
 
 ## Install
 
-With Go 1.26 or later on macOS, run:
+With npm on macOS or Linux, run:
+
+```sh
+npm install -g @laststance/v
+```
+
+With Go 1.26 or later, run:
 
 ```sh
 go install laststance.io/v@latest
@@ -18,7 +24,7 @@ Run `v` from the directory you want both shells to open in. If your shell cannot
 
 ## Controls
 
-Press **Ctrl+G**, release it, then press one key. While the terminal is split, the bottom-left corner shows the focused pane number and `^G for keys`. After **Ctrl+G**, it lists the keys you can press next. When one pane remains, its shell uses the full height. Press **Ctrl+G**, then `s`, to split it again.
+Press **Ctrl+G**, release it, then press one key. While the terminal is split, the bottom-left corner shows only `Ctrl+G`. After **Ctrl+G**, it lists the keys you can press next. When one pane remains, its shell uses the full height. Press **Ctrl+G**, then `s`, to split it again.
 
 | Key | Action |
 | --- | --- |

@@ -67,8 +67,9 @@ func run() error {
 		return err
 	}
 	defer term.Restore(in, saved)
-	defer fmt.Fprint(os.Stdout, "\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?1049l")
-	if _, err := io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[2J"); err != nil {
+	defer fmt.Fprint(os.Stdout, "\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1049l")
+	// v writes every cell itself; keep the host terminal from wrapping a full-width row.
+	if _, err := io.WriteString(os.Stdout, "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[?7l\x1b[2J"); err != nil {
 		return err
 	}
 	defer m.shutdown()

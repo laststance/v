@@ -1,0 +1,124 @@
+name: Fallow
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fallow-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dead-code:
+    name: Fallow dead-code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare environment
+        uses: ./.github/actions/prepare
+      - name: Run fallow dead-code
+        run: pnpm fallow:dead-code
+
+  dupes:
+    name: Fallow dupes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare environment
+        uses: ./.github/actions/prepare
+      - name: Run fallow dupes
+        run: pnpm fallow:dupes
+
+  architecture:
+    name: Fallow architecture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare environment
+        uses: ./.github/actions/prepare
+      - name: Run fallow architecture
+        run: pnpm fallow:architecture
+
+  health:
+    name: Fallow health
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare environment
+        uses: ./.github/actions/prepare
+      - name: Run fallow health
+        run: pnpm fallow:health
+
+  analyses:
+    # Audit gates what the change introduces; discovery reports stay visible in the job summary without failing the PR.
+    name: Fallow analyses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      FALLOW_AUDIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare environment
+        uses: ./.github/actions/prepare
+
+      - parallel:
+          - name: Run fallow audit
+            shell: bash
+            run: >-
+              pnpm exec fallow audit --dead-code-baseline fallow-dead-code-baseline.json
+              --dupes-baseline fallow-dupes-baseline.json --health-baseline fallow-health-baseline.json
+              --format markdown | tee -a "$GITHUB_STEP_SUMMARY"
+
+          - name: Report fallow flags
+            run: |
+              pnpm exec fallow flags --format markdown >> "$GITHUB_STEP_SUMMARY" ||
+                echo "::warning::fallow flags ended with $?"
+
+          - name: Report fallow security candidates
+            run: |
+              {
+                echo '## Fallow security candidates (unverified)'
+                echo '```text'
+                pnpm exec fallow security --summary || echo "fallow security ended with $?"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+
+          - name: Report fallow similar code
+            run: |
+              {
+                echo '## Fallow similar code (candidates)'
+                echo '```text'
+                pnpm exec fallow similar-code setup --local --yes --quiet &&
+                  pnpm exec fallow similar-code ||
+                  echo "fallow similar-code ended with $?"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+
+          - name: Report fallow suppressions
+            run: |
+              {
+                echo '## Fallow suppressions'
+                echo '```text'
+                pnpm exec fallow suppressions --summary || echo "fallow suppressions ended with $?"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"

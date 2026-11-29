@@ -50,7 +50,7 @@ func TestLastShellReclaimsTheControlsRowAfterCloseOrExit(t *testing.T) {
 			t.Errorf("bottom row displays %q, want original shell output %q", row, "last row")
 		}
 	}
-	if row := drawBottomRow(); !strings.HasPrefix(row, "1/2 · ^G for keys") {
+	if row := drawBottomRow(); !strings.HasPrefix(row, "Ctrl+G") {
 		t.Fatalf("initial bottom row displays %q, want split controls", row)
 	}
 
@@ -64,7 +64,7 @@ func TestLastShellReclaimsTheControlsRowAfterCloseOrExit(t *testing.T) {
 	keys.feed([]byte("\as"), false, m.handleInput)
 
 	// Assert
-	if row := drawBottomRow(); !strings.HasPrefix(row, "2/2 · ^G for keys") {
+	if row := drawBottomRow(); !strings.HasPrefix(row, "Ctrl+G") {
 		t.Fatalf("bottom row after splitting displays %q, want split controls", row)
 	}
 	assertSize(original, 3, 40)
@@ -75,6 +75,42 @@ func TestLastShellReclaimsTheControlsRowAfterCloseOrExit(t *testing.T) {
 
 	// Assert
 	assertOriginalFillsWindow()
+}
+
+func TestRepeatedSplitsLeaveOneCtrlGFooterOnTheBottomRow(t *testing.T) {
+	// Arrange
+	m := newMux(100, 8)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	outer := vt.NewEmulator(100, 8)
+	defer outer.Close()
+	draw := func() {
+		t.Helper()
+		var output bytes.Buffer
+		if err := m.draw(&output); err != nil {
+			t.Fatal(err)
+		}
+		outer.Write(output.Bytes())
+	}
+	draw()
+
+	// Act: split three times, drawing each incremental frame into the same terminal.
+	for range 3 {
+		m.handleInput(splitPane, nil)
+		draw()
+	}
+
+	// Assert
+	bottom := strings.Split(outer.String(), "\n")[7]
+	if got := strings.Count(bottom, "Ctrl+G"); got != 1 {
+		t.Errorf("bottom row contains Ctrl+G %d times, want 1: %q", got, bottom)
+	}
+	if strings.Contains(bottom, "for keys") {
+		t.Errorf("bottom row contains the removed resting hint: %q", bottom)
+	}
 }
 
 func TestNarrowShellShowsSplitErrorUntilTheNextKey(t *testing.T) {
@@ -110,7 +146,7 @@ func TestNarrowShellShowsSplitErrorUntilTheNextKey(t *testing.T) {
 	// Act
 	keys.feed([]byte("\a"), false, m.handleInput)
 	// An 8-column window has room for the prefix but not a whole key and its label.
-	assertBottomRow("^G")
+	assertBottomRow("s split")
 	keys.feed([]byte("s"), false, m.handleInput)
 
 	// Assert
@@ -200,7 +236,7 @@ func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 		outer.Write(output.Bytes())
 		return strings.TrimRight(strings.Split(outer.String(), "\n")[3], " ")
 	}
-	resting := " 1/2 · ^G for keys" + strings.Repeat(" ", 52) + "│"
+	resting := " Ctrl+G" + strings.Repeat(" ", 63) + "│"
 	if got := drawBottomRow(); got != resting {
 		t.Fatalf("resting bottom row displays %q, want %q", got, resting)
 	}
@@ -209,7 +245,7 @@ func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 	keys.feed([]byte("\a"), false, m.handleInput)
 
 	// Assert
-	awaiting := " 1/2 · ^G › ←/→ focus  s split  -/+ width  x close  esc cancel" + strings.Repeat(" ", 8) + "│"
+	awaiting := " ←/→ focus  s split  -/+ width  x close" + strings.Repeat(" ", 31) + "│"
 	if got := drawBottomRow(); got != awaiting {
 		t.Errorf("bottom row after Ctrl+G displays %q, want %q", got, awaiting)
 	}
@@ -223,9 +259,9 @@ func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 	}
 }
 
-// Value: protects=split-mode feedback keeps the pane number and is cut to the width; fails_when=message dropped or overruns;
+// Value: protects=split-mode feedback is cut to the width; fails_when=message dropped or overruns;
 // why_new=only the single-shell message path was covered; seam=none; no_claim=message wording
-func TestSplitErrorKeepsThePaneNumberAndIsCutToTheWindowWidth(t *testing.T) {
+func TestSplitErrorIsCutToTheWindowWidth(t *testing.T) {
 	// Arrange
 	left := &pane{screen: vt.NewEmulator(8, 3), visible: true}
 	right := &pane{screen: vt.NewEmulator(8, 3), visible: true, offset: 9}
@@ -243,14 +279,14 @@ func TestSplitErrorKeepsThePaneNumberAndIsCutToTheWindowWidth(t *testing.T) {
 	outer.Write(output.Bytes())
 
 	// Assert
-	want := " 1/2 · No room to"
+	want := " No room to split"
 	if got := strings.TrimRight(strings.Split(outer.String(), "\n")[3], " "); got != want {
 		t.Errorf("bottom row displays %q, want %q", got, want)
 	}
 }
 
 // Value: protects=a lone shell's Ctrl+G row lists only keys that work and vanishes on Esc; fails_when=focus/width keys shown or row stays;
-// why_new=narrow test shows only ^G; seam=none; no_claim=colors
+// why_new=narrow test shows only the first whole group; seam=none; no_claim=colors
 func TestSingleShellCtrlGListsOnlyUsableKeysUntilEsc(t *testing.T) {
 	// Arrange
 	only := &pane{screen: vt.NewEmulator(40, 4), visible: true}
@@ -272,7 +308,7 @@ func TestSingleShellCtrlGListsOnlyUsableKeysUntilEsc(t *testing.T) {
 	keys.feed([]byte("\a"), false, m.handleInput)
 
 	// Assert
-	if got, want := drawBottomRow(), " ^G › s split  x close  esc cancel"; got != want {
+	if got, want := drawBottomRow(), " s split  x close"; got != want {
 		t.Errorf("bottom row after Ctrl+G displays %q, want %q", got, want)
 	}
 
@@ -320,13 +356,13 @@ func TestOnlyDividersWithABlankCellAfterTheFooterReachTheBottomRow(t *testing.T)
 	}{
 		{
 			name:      "divider right after the footer text is left out",
-			leftWidth: 18,
-			want:      " 1/3 · ^G for keys" + strings.Repeat(" ", 22) + "│",
+			leftWidth: 7,
+			want:      " Ctrl+G" + strings.Repeat(" ", 22) + "│",
 		},
 		{
 			name:      "divider one blank cell after the footer text is drawn",
-			leftWidth: 19,
-			want:      " 1/3 · ^G for keys" + strings.Repeat(" ", 1) + "│" + strings.Repeat(" ", 21) + "│",
+			leftWidth: 8,
+			want:      " Ctrl+G" + strings.Repeat(" ", 1) + "│" + strings.Repeat(" ", 21) + "│",
 		},
 	}
 	for _, tc := range cases {
@@ -377,7 +413,7 @@ func TestControlsRowNeverPassesControlCharactersFromAMessage(t *testing.T) {
 	outer := vt.NewEmulator(81, 4)
 	defer outer.Close()
 	outer.Write(output.Bytes())
-	want := " 1/2 · chdir /tmp/[2Jx: no such file or directory"
+	want := " chdir /tmp/[2Jx: no such file or directory"
 	if got := strings.TrimRight(strings.Split(outer.String(), "\n")[3], " "); got != want {
 		t.Errorf("bottom row displays %q, want %q", got, want)
 	}
