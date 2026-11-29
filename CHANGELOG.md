@@ -9,5 +9,4 @@
 
 ### Added
 
-- npm distribution as `@laststance/v` with bundled macOS and Linux binaries for x64 and arm64.
-- Go, npm-package, and Fallow CI coverage for dead code, duplicates, architecture, health, audit, flags, security candidates, similar code, and suppressions.
+- Go CI coverage for formatting, vetting, tests, builds, and cross-compilation.
