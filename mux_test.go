@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
@@ -440,5 +441,195 @@ func TestControlsRowNeverPassesControlCharactersFromAMessage(t *testing.T) {
 	want := " chdir /tmp/[2Jx: no such file or directory"
 	if got := strings.TrimRight(strings.Split(outer.String(), "\n")[3], " "); got != want {
 		t.Errorf("bottom row displays %q, want %q", got, want)
+	}
+}
+
+func TestClickingAPaneMovesFocusAndHardwareCursorAcrossSplits(t *testing.T) {
+	// Arrange: three panes across 62 columns (20 + │ + 20 + │ + 20), 4 rows (3 shell + 1 footer).
+	first := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	second := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	third := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 42}
+	first.screen.WriteString("L")
+	second.screen.WriteString("M")
+	third.screen.WriteString("R")
+	m := &mux{columns: 62, rows: 4, active: 0, panes: []*pane{first, second, third}}
+	outer := vt.NewEmulator(62, 4)
+	defer outer.Close()
+	var keys inputDecoder
+	draw := func() {
+		t.Helper()
+		var out bytes.Buffer
+		if err := m.draw(&out); err != nil {
+			t.Fatal(err)
+		}
+		outer.Write(out.Bytes())
+	}
+	draw()
+
+	// Act: left-click inside the rightmost pane (1-based col 50, row 2).
+	keys.feed([]byte("\x1b[<0;50;2M\x1b[<0;50;2m"), false, m.handleInput)
+	draw()
+
+	// Assert
+	if m.active != 2 {
+		t.Fatalf("active pane is %d, want 2", m.active)
+	}
+	if pos := outer.CursorPosition(); pos.X != 43 || pos.Y != 0 {
+		t.Fatalf("cursor moved to %v, want column 43 on row 0", pos)
+	}
+
+	// Act: click inside the middle pane via legacy X10 report (1-based col 25, row 1).
+	keys.feed([]byte{'\x1b', '[', 'M', 32 + 0, 32 + 25, 32 + 1, '\x1b', '[', 'M', 32 + 3, 32 + 25, 32 + 1}, false, m.handleInput)
+	draw()
+
+	// Assert
+	if m.active != 1 {
+		t.Fatalf("active pane is %d, want 1", m.active)
+	}
+	if pos := outer.CursorPosition(); pos.X != 22 || pos.Y != 0 {
+		t.Fatalf("cursor moved to %v, want column 22 on row 0", pos)
+	}
+
+	// Act: clicking a divider (1-based col 21), the controls row (row 4), a wheel tick,
+	// or a stray release over the left pane must keep focus on pane 1.
+	keys.feed([]byte("\x1b[<0;21;2M\x1b[<0;5;4M\x1b[<64;5;2M\x1b[<0;5;2m"), false, m.handleInput)
+
+	// Assert
+	if m.active != 1 {
+		t.Fatalf("active pane changed to %d after non-pane click/wheel/release, want 1", m.active)
+	}
+
+	// Act: press Ctrl+G then click the left pane to cancel awaiting and move focus.
+	keys.feed([]byte("\a"), false, m.handleInput)
+	if !m.awaiting {
+		t.Fatal("expected Ctrl+G to enter awaiting state")
+	}
+	keys.feed([]byte("\x1b[<0;5;2M\x1b[<0;5;2m"), false, m.handleInput)
+	draw()
+
+	// Assert
+	if m.active != 0 || m.awaiting {
+		t.Fatalf("active=%d awaiting=%v, want active=0 awaiting=false", m.active, m.awaiting)
+	}
+	if pos := outer.CursorPosition(); pos.X != 1 || pos.Y != 0 {
+		t.Fatalf("cursor moved to %v, want column 1 on row 0", pos)
+	}
+	if got := strings.TrimSpace(strings.Split(outer.String(), "\n")[3]); !strings.HasPrefix(got, "Ctrl+G") {
+		t.Fatalf("bottom row displays %q, want resting Ctrl+G footer", got)
+	}
+}
+
+func TestMouseReportingFollowsSplitStateAndDisablesOnSinglePane(t *testing.T) {
+	// Arrange
+	m := newMux(81, 6)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	drawBytes := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := m.draw(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	// Act & Assert: first split frame enables SGR mouse reporting once.
+	first := drawBytes()
+	if !strings.Contains(first, mouseEnter) {
+		t.Fatalf("initial split frame did not enable mouse reporting: %q", first)
+	}
+	m.handleOutput(paneEvent{pane: m.panes[0], output: []byte("hello")})
+	second := drawBytes()
+	if strings.Contains(second, mouseEnter) {
+		t.Fatalf("subsequent split frame re-emitted mouse reporting: %q", second)
+	}
+
+	// Act & Assert: closing down to one pane disables mouse reporting.
+	m.handleInput(closePane, nil)
+	single := drawBytes()
+	if !strings.Contains(single, mouseExit) {
+		t.Fatalf("single-pane frame did not disable mouse reporting: %q", single)
+	}
+
+	// Act & Assert: splitting again re-enables mouse reporting.
+	m.handleInput(splitPane, nil)
+	resplit := drawBytes()
+	if !strings.Contains(resplit, mouseEnter) {
+		t.Fatalf("re-split frame did not re-enable mouse reporting: %q", resplit)
+	}
+
+	// Assert: terminal exit always disables mouse reporting unconditionally.
+	if !strings.Contains(terminalExit, mouseExit) {
+		t.Fatalf("terminalExit %q does not disable mouse reporting", terminalExit)
+	}
+}
+
+func TestChildMouseAndFocusEventsForwardOnlyWhenOptedIn(t *testing.T) {
+	// Arrange: left is a plain shell (no mouse/focus modes), right opts into SGR mouse and focus events.
+	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41}
+	right.screen.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(mode ansi.Mode) { right.noteMode(mode, true) },
+		DisableMode: func(mode ansi.Mode) { right.noteMode(mode, false) },
+	})
+	right.screen.WriteString("\x1b[?1000h\x1b[?1006h\x1b[?1004h")
+	m := &mux{columns: 81, rows: 6, active: 0, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act: focus-switching click on right pane must focus right, send focus-in, and swallow click+release.
+	keys.feed([]byte("\x1b[<0;46;3M\x1b[<0;46;3m"), false, m.handleInput)
+
+	// Assert
+	if m.active != 1 {
+		t.Fatalf("active pane is %d, want 1", m.active)
+	}
+	if got := right.queued.String(); got != "\x1b[I" {
+		t.Fatalf("right pane received %q on focus switch, want only focus-in %q", got, "\x1b[I")
+	}
+	right.queued.Reset()
+
+	// Act: clicking inside the already-focused right pane forwards pane-local coordinates (46 - 41 = 5).
+	keys.feed([]byte("\x1b[<0;46;3M\x1b[<0;46;3m"), false, m.handleInput)
+
+	// Assert
+	if got, want := right.queued.String(), "\x1b[<0;5;3M\x1b[<0;5;3m"; got != want {
+		t.Fatalf("right pane received %q, want %q", got, want)
+	}
+	right.queued.Reset()
+
+	// Act: click left pane (switches focus back, sends blur to right), then wheel-scroll over right pane
+	// and click/wheel inside left pane.
+	keys.feed([]byte("\x1b[<0;10;2M\x1b[<0;10;2m"), false, m.handleInput)
+	keys.feed([]byte("\x1b[<64;46;3M"), false, m.handleInput)
+	keys.feed([]byte("\x1b[<0;10;2M\x1b[<0;10;2m\x1b[<65;10;2M"), false, m.handleInput)
+
+	// Assert: left pane never receives raw mouse bytes; right pane got blur + pane-local wheel tick.
+	if m.active != 0 {
+		t.Fatalf("active pane is %d, want 0", m.active)
+	}
+	if got := left.queued.String(); got != "" {
+		t.Fatalf("plain shell left pane received mouse bytes %q, want none", got)
+	}
+	if got, want := right.queued.String(), "\x1b[O\x1b[<64;5;3M"; got != want {
+		t.Fatalf("right pane received %q, want %q", got, want)
+	}
+}
+
+func TestLegacyX10ChildMouseForwardingPreservesRawBytesPastColumn95(t *testing.T) {
+	// Arrange: wide pane with X10 mouse mode only (no SGR); column 101 (0-based 100) encodes as raw 0x85.
+	p := &pane{screen: vt.NewEmulator(120, 5), visible: true, offset: 0, mouseNormal: true}
+	m := &mux{columns: 120, rows: 6, active: 0, panes: []*pane{p}}
+
+	// Act
+	m.handleMouse(mouseEvent{button: 0, x: 100, y: 2, release: false})
+	m.handleMouse(mouseEvent{button: 0, x: 100, y: 2, release: true})
+
+	// Assert: raw bytes must not be UTF-8 encoded (byte(100)+33 == 133 == 0x85).
+	want := []byte{'\x1b', '[', 'M', 32, 133, 35, '\x1b', '[', 'M', 35, 133, 35}
+	if got := p.queued.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("X10 bytes = %x, want %x", got, want)
 	}
 }

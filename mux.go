@@ -3,26 +3,30 @@ package main
 import (
 	"os"
 	"slices"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 const minSplitWidth = 4
 
 // mux owns the column order, input focus, and visible state on one event loop.
 type mux struct {
-	panes        []*pane
-	active       int
-	columns      int
-	rows         int
-	shell        string
-	events       chan paneEvent
-	done         chan struct{}
-	dirty        bool
-	awaiting     bool
-	message      string
-	pasteTarget  *pane
-	pasteWrapped bool
-	previous     []string
-	cursor       string
+	panes          []*pane
+	active         int
+	columns        int
+	rows           int
+	shell          string
+	events         chan paneEvent
+	done           chan struct{}
+	dirty          bool
+	awaiting       bool
+	message        string
+	pasteTarget    *pane
+	pasteWrapped   bool
+	previous       []string
+	cursor         string
+	mouseTracking  bool
+	swallowRelease bool
 }
 
 // newMux prepares the workspace using the shell chosen by the user's login environment.
@@ -121,6 +125,10 @@ func (m *mux) split() {
 	}
 	m.rememberWidths()
 	p.weight = width - 1 - right
+	m.swallowRelease = false
+	if p.focusEvents {
+		p.send([]byte(ansi.Blur))
+	}
 	m.active++
 	m.panes = slices.Insert(m.panes, m.active, added)
 	m.layout()
@@ -156,18 +164,113 @@ func (m *mux) remove(index int) {
 		m.pasteTarget = nil
 	}
 	m.panes = slices.Delete(m.panes, index, index+1)
+	m.swallowRelease = false
 	if len(m.panes) > 0 {
 		// A right-hand split gives its width and focus back to the pane on its left.
 		neighbor := max(0, index-1)
 		m.panes[neighbor].weight += p.weight + 1
 		if m.active == index {
 			m.active = neighbor
+			if m.panes[neighbor].focusEvents {
+				m.panes[neighbor].send([]byte(ansi.Focus))
+			}
 		} else if m.active > index {
 			m.active--
 		}
 		m.layout()
 	}
 	p.close()
+}
+
+// splitVisible reports whether at least two panes are visible side by side.
+func (m *mux) splitVisible() bool {
+	visible := 0
+	for _, p := range m.panes {
+		if p.visible {
+			visible++
+			if visible > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// paneAt returns the visible pane index containing outer 0-based cell (x, y), or -1.
+func (m *mux) paneAt(x, y int) int {
+	if x < 0 || y < 0 || y >= m.height() {
+		return -1
+	}
+	for i, p := range m.panes {
+		if !p.visible {
+			continue
+		}
+		if x >= p.offset && x < p.offset+p.screen.Width() {
+			return i
+		}
+	}
+	return -1
+}
+
+// focus moves keyboard input to index and notifies panes that opted into focus events.
+func (m *mux) focus(index int) {
+	if index < 0 || index >= len(m.panes) || index == m.active {
+		return
+	}
+	prev := m.panes[m.active]
+	next := m.panes[index]
+	m.active = index
+	if prev.focusEvents {
+		prev.send([]byte(ansi.Blur))
+	}
+	if next.focusEvents {
+		next.send([]byte(ansi.Focus))
+	}
+}
+
+// handleMouse focuses another visible pane on left click and forwards opted-in events to children.
+func (m *mux) handleMouse(ev mouseEvent) {
+	idx := m.paneAt(ev.x, ev.y)
+	switch {
+	case ev.isPrimaryPress():
+		if idx < 0 {
+			m.swallowRelease = false
+			if m.message != "" {
+				m.message, m.dirty = "", true
+			}
+			return
+		}
+		if idx != m.active {
+			m.focus(idx)
+			m.message, m.dirty = "", true
+			m.swallowRelease = true
+			return
+		}
+		m.swallowRelease = false
+		if m.message != "" {
+			m.message, m.dirty = "", true
+		}
+		m.panes[idx].sendMouse(ev)
+	case ev.release:
+		if m.swallowRelease {
+			m.swallowRelease = false
+			return
+		}
+		if idx >= 0 && idx == m.active {
+			m.panes[idx].sendMouse(ev)
+		}
+	case ev.isWheel():
+		if idx >= 0 {
+			m.panes[idx].sendMouse(ev)
+		}
+	default:
+		if ev.isPress() {
+			m.swallowRelease = false
+		}
+		if idx >= 0 && idx == m.active {
+			m.panes[idx].sendMouse(ev)
+		}
+	}
 }
 
 // handleOutput applies data only while the originating pane still belongs to this session.
@@ -198,16 +301,22 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		p.send(data)
 		return
 	}
+	if kind == mouseInput {
+		if ev, _, status := parseMouse(data); status == mouseComplete {
+			m.handleMouse(ev)
+		}
+		return
+	}
 	m.awaiting, m.message, m.dirty = false, "", true
 	switch kind {
 	case commandPrefix:
 		m.awaiting = true
 	case focusLeft, focusRight:
-		if kind == focusLeft {
-			m.active = max(0, m.active-1)
-		} else {
-			m.active = min(len(m.panes)-1, m.active+1)
+		target := max(0, m.active-1)
+		if kind == focusRight {
+			target = min(len(m.panes)-1, m.active+1)
 		}
+		m.focus(target)
 		m.layout()
 	case splitPane:
 		m.split()

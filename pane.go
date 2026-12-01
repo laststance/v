@@ -29,6 +29,12 @@ type pane struct {
 	visible     bool
 	bracketed   bool
 	cursorKeys  bool
+	mouseX10    bool
+	mouseNormal bool
+	mouseButton bool
+	mouseAny    bool
+	mouseSGR    bool
+	focusEvents bool
 	stopped     chan struct{}
 	exited      chan struct{}
 	repliesDone chan struct{}
@@ -110,14 +116,68 @@ func (p *pane) noteDirectory(raw string) {
 	}
 }
 
-// noteMode tracks the two child modes that affect how outer keyboard input is delivered.
+// noteMode tracks child modes that affect how outer keyboard, mouse, and focus events are delivered.
 func (p *pane) noteMode(mode ansi.Mode, enabled bool) {
 	switch mode {
 	case ansi.ModeBracketedPaste:
 		p.bracketed = enabled
 	case ansi.ModeCursorKeys:
 		p.cursorKeys = enabled
+	case ansi.ModeMouseX10:
+		p.mouseX10 = enabled
+	case ansi.ModeMouseNormal:
+		p.mouseNormal = enabled
+	case ansi.ModeMouseButtonEvent:
+		p.mouseButton = enabled
+	case ansi.ModeMouseAnyEvent:
+		p.mouseAny = enabled
+	case ansi.ModeMouseExtSgr:
+		p.mouseSGR = enabled
+	case ansi.ModeFocusEvent:
+		p.focusEvents = enabled
 	}
+}
+
+// wantsMouse reports whether the child program in this pane has opted into this mouse event.
+func (p *pane) wantsMouse(ev mouseEvent) bool {
+	if p.mouseAny {
+		return true
+	}
+	if p.mouseButton {
+		return !ev.isMotion() || ev.button&mouseButtonMask != 3
+	}
+	if p.mouseNormal {
+		return !ev.isMotion()
+	}
+	if p.mouseX10 {
+		return ev.isPress()
+	}
+	return false
+}
+
+// sendMouse translates an outer-screen mouse event to pane-local coordinates for an opted-in child.
+func (p *pane) sendMouse(ev mouseEvent) {
+	if !p.wantsMouse(ev) {
+		return
+	}
+	localX := ev.x - p.offset
+	localY := ev.y
+	if localX < 0 || localY < 0 || localX >= p.screen.Width() || localY >= p.screen.Height() {
+		return
+	}
+	if p.mouseSGR {
+		p.send([]byte(ansi.MouseSgr(ev.button, localX, localY, ev.release)))
+		return
+	}
+	// Legacy X10 mouse coordinates fit in one raw byte only up to column/row 222 (0-based).
+	if localX >= 223 || localY >= 223 || ev.button > 223 {
+		return
+	}
+	b := ev.button
+	if ev.release {
+		b = (b &^ mouseButtonMask) | 3
+	}
+	p.send([]byte{'\x1b', '[', 'M', b + 32, byte(localX) + 33, byte(localY) + 33})
 }
 
 // readOutput sends independent PTY reads to the compositor in arrival order.
