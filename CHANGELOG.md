@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- Click any visible pane while split to move focus directly to that pane (supporting both SGR and X10 terminal mouse reports).
+- Mouse reporting automatically enables while two or more panes are visible and disables when returning to a single pane or exiting.
+- Forward pane-local mouse and focus events to child applications that opt into terminal mouse or focus reporting.
+
 ## [0.2.0] - 2026-11-30
 
 ### Changed

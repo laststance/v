@@ -18,7 +18,7 @@ Run `v` from the directory you want both shells to open in. If your shell cannot
 
 ## Controls
 
-Press **Ctrl+G**, release it, then press one key. While the terminal is split, the bottom-left corner shows only `Ctrl+G`. After **Ctrl+G**, it lists the keys you can press next. When one pane remains, its shell uses the full height. Press **Ctrl+G**, then `s`, to split it again.
+While the terminal is split, click any pane to focus it, or press **Ctrl+G**, release it, then press one key. The bottom-left corner shows only `Ctrl+G` until you press it, then lists the keys you can press next. When one pane remains, its shell uses the full height. Press **Ctrl+G**, then `s`, to split it again.
 
 | Key | Action |
 | --- | --- |
@@ -32,7 +32,7 @@ Press **Ctrl+G**, release it, then press one key. While the terminal is split, t
 
 Typing `exit` in a shell also closes its pane. Other panes keep running.
 
-In Terminal.app, use **⌘V** to paste into the focused shell. For a single line, drag to select and press **⌘C**. For several visible lines from one pane, hold **Option** while dragging to make a rectangular selection. The mouse remains available for Terminal.app text selection.
+In Terminal.app, use **⌘V** to paste into the focused shell. While split, click any pane to focus it; hold **Fn** while dragging to select text (or **Fn+Option** for a rectangular selection), then press **⌘C**. When one pane remains, mouse reporting turns off so normal dragging selects text.
 
 ## Build
 

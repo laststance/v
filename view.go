@@ -9,6 +9,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+const (
+	mouseEnter = "\x1b[?1000h\x1b[?1006h"
+	mouseExit  = "\x1b[?1006l\x1b[?1000l"
+)
+
 // palette holds the SGR parameters of v's own chrome: the pane divider and the controls row.
 // Every color lives here so a future theme can restyle the chrome by swapping one value.
 type palette struct {
@@ -155,10 +160,22 @@ func (m *mux) draw(out io.Writer) error {
 	if !p.screen.CursorHidden() {
 		cursor += "\x1b[?25h"
 	}
-	if changes.Len() == 0 && cursor == m.cursor {
+	wantMouse := m.splitVisible()
+	mouse := ""
+	if wantMouse != m.mouseTracking {
+		if wantMouse {
+			mouse = mouseEnter
+		} else {
+			mouse = mouseExit
+		}
+	}
+	if changes.Len() == 0 && cursor == m.cursor && mouse == "" {
 		return nil
 	}
 	m.cursor = cursor
-	_, err := io.WriteString(out, "\x1b[?25l"+changes.String()+cursor)
-	return err
+	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor); err != nil {
+		return err
+	}
+	m.mouseTracking = wantMouse
+	return nil
 }

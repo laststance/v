@@ -13,12 +13,12 @@ import (
 )
 
 const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
-const terminalExit = "\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+const terminalExit = "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
 
 const usage = `v — side-by-side shells
 
 Run v in a terminal to open two shells in the current directory.
-Press Ctrl+G, release it, then press one key:
+Click a pane to focus it while split, or press Ctrl+G, release it, then press one key:
 
   Left or Ctrl+B    Focus the pane on the left
   Right or Ctrl+F   Focus the pane on the right
@@ -29,7 +29,7 @@ Press Ctrl+G, release it, then press one key:
   Esc               Cancel
 
 You can also type exit in a shell. Closing the last pane returns to your prompt.
-In Terminal.app, Option-drag selects a rectangle for Command+C. Command+V pastes.
+In Terminal.app, hold Fn while dragging to select text while split (Fn+Option for a rectangle). Command+V pastes.
 `
 
 func main() {

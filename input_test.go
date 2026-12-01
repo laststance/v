@@ -85,3 +85,112 @@ func TestEscapeAndEditingKeysReachTheShellUnchanged(t *testing.T) {
 		t.Fatalf("shell received %q", received.String())
 	}
 }
+
+func TestSGRMouseClickCanArriveInSeparateReads(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var kinds []inputKind
+	var mouse []string
+	var typed bytes.Buffer
+	emit := func(kind inputKind, data []byte) {
+		kinds = append(kinds, kind)
+		switch kind {
+		case mouseInput:
+			mouse = append(mouse, string(data))
+		case shellInput:
+			typed.Write(data)
+		}
+	}
+
+	// Act: split an SGR press across reads, then mix typing with another click in one chunk.
+	for _, part := range []string{"\x1b", "[<", "0;42", ";7M", "\x1b[<0;42;7m", "hi\x1b[<0;12;3Mbye"} {
+		d.feed([]byte(part), false, emit)
+	}
+
+	// Assert
+	wantKinds := []inputKind{mouseInput, mouseInput, shellInput, mouseInput, shellInput}
+	wantMouse := []string{"\x1b[<0;42;7M", "\x1b[<0;42;7m", "\x1b[<0;12;3M"}
+	if !slices.Equal(kinds, wantKinds) {
+		t.Fatalf("actions %v, want %v", kinds, wantKinds)
+	}
+	if !slices.Equal(mouse, wantMouse) {
+		t.Fatalf("mouse sequences %q, want %q", mouse, wantMouse)
+	}
+	if typed.String() != "hibye" {
+		t.Fatalf("typed text %q, want %q", typed.String(), "hibye")
+	}
+}
+
+func TestX10MouseReportIsDecodedAcrossReads(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var events []mouseEvent
+	emit := func(kind inputKind, data []byte) {
+		if kind != mouseInput {
+			t.Fatalf("unexpected input kind %v (%q)", kind, data)
+		}
+		ev, _, status := parseMouse(data)
+		if status != mouseComplete {
+			t.Fatalf("expected complete mouse event from %q, got status %v", data, status)
+		}
+		events = append(events, ev)
+	}
+	press := []byte{'\x1b', '[', 'M', 32 + 0, 32 + 10, 32 + 5}
+	release := []byte{'\x1b', '[', 'M', 32 + 3, 32 + 10, 32 + 5}
+
+	// Act
+	d.feed(press[:3], false, emit)
+	d.feed(press[3:5], false, emit)
+	d.feed(append(press[5:], release...), false, emit)
+
+	// Assert
+	want := []mouseEvent{
+		{button: 0, x: 9, y: 4, release: false},
+		{button: 3, x: 9, y: 4, release: true},
+	}
+	if !slices.Equal(events, want) {
+		t.Fatalf("decoded events %+v, want %+v", events, want)
+	}
+}
+
+func TestClickingWhileAwaitingCtrlGCancelsCommandBeforeMouseEvent(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var kinds []inputKind
+	emit := func(kind inputKind, _ []byte) { kinds = append(kinds, kind) }
+
+	// Act: a press cancels Ctrl+G; wheel and release leave a pending Ctrl+G intact.
+	d.feed([]byte("\a\x1b[<0;45;3M"), false, emit)
+	d.feed([]byte("\a\x1b[<64;45;3M\x1b[<0;45;3ms"), false, emit)
+
+	// Assert
+	want := []inputKind{
+		commandPrefix, cancelCommand, mouseInput,
+		commandPrefix, mouseInput, mouseInput, splitPane,
+	}
+	if !slices.Equal(kinds, want) {
+		t.Fatalf("actions %v, want %v", kinds, want)
+	}
+}
+
+func TestPastingSGRMouseSequenceReachesShellAsLiteralText(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var kinds []inputKind
+	var pasted bytes.Buffer
+	emit := func(kind inputKind, data []byte) {
+		if kind == pasteInput {
+			pasted.Write(data)
+		} else {
+			kinds = append(kinds, kind)
+		}
+	}
+
+	// Act
+	d.feed([]byte("\x1b[200~\x1b[<0;12;3M\x1b[201~"), false, emit)
+
+	// Assert
+	if !slices.Equal(kinds, []inputKind{beginPaste, endPaste}) || pasted.String() != "\x1b[<0;12;3M" {
+		t.Fatalf("paste actions %v, text %q", kinds, pasted.String())
+	}
+}
