@@ -11,22 +11,25 @@ const minSplitWidth = 4
 
 // mux owns the column order, input focus, and visible state on one event loop.
 type mux struct {
-	panes          []*pane
-	active         int
-	columns        int
-	rows           int
-	shell          string
-	events         chan paneEvent
-	done           chan struct{}
-	dirty          bool
-	awaiting       bool
-	message        string
-	pasteTarget    *pane
-	pasteWrapped   bool
-	previous       []string
-	cursor         string
-	mouseTracking  bool
-	swallowRelease bool
+	panes           []*pane
+	active          int
+	columns         int
+	rows            int
+	shell           string
+	events          chan paneEvent
+	done            chan struct{}
+	dirty           bool
+	awaiting        bool
+	message         string
+	pasteTarget     *pane
+	pasteWrapped    bool
+	previous        []string
+	cursor          string
+	mouseTracking   bool
+	swallowRelease  bool
+	selection       *selection
+	pendingOSC52    string
+	copyToClipboard func(string)
 }
 
 // newMux prepares the workspace using the shell chosen by the user's login environment.
@@ -35,7 +38,11 @@ func newMux(columns, rows int) *mux {
 	if shell == "" {
 		shell = "/bin/sh"
 	}
-	return &mux{columns: columns, rows: rows, shell: shell, events: make(chan paneEvent, 32), done: make(chan struct{})}
+	return &mux{
+		columns: columns, rows: rows, shell: shell,
+		events: make(chan paneEvent, 32), done: make(chan struct{}),
+		copyToClipboard: systemClipboardCopy,
+	}
 }
 
 // start opens both initial shells in the command's working directory.
@@ -70,6 +77,7 @@ func (m *mux) height() int {
 
 // layout scales the preferred widths to the outer TTY and notifies each visible shell.
 func (m *mux) layout() {
+	m.clearSelection()
 	m.dirty = true
 	cells := m.columns - len(m.panes) + 1
 	compact := cells < len(m.panes)
@@ -228,11 +236,13 @@ func (m *mux) focus(index int) {
 	}
 }
 
-// handleMouse focuses another visible pane on left click and forwards opted-in events to children.
+// handleMouse focuses panes, forwards mouse events to opted-in children, and
+// turns drags in ordinary shells into terminal selections.
 func (m *mux) handleMouse(ev mouseEvent) {
 	idx := m.paneAt(ev.x, ev.y)
 	switch {
 	case ev.isPrimaryPress():
+		m.clearSelection()
 		if idx < 0 {
 			m.swallowRelease = false
 			if m.message != "" {
@@ -240,18 +250,33 @@ func (m *mux) handleMouse(ev mouseEvent) {
 			}
 			return
 		}
-		if idx != m.active {
+		focusChanged := idx != m.active
+		if focusChanged {
 			m.focus(idx)
 			m.message, m.dirty = "", true
 			m.swallowRelease = true
+		} else {
+			m.swallowRelease = false
+			if m.message != "" {
+				m.message, m.dirty = "", true
+			}
+		}
+		p := m.panes[idx]
+		if p.wantsMouse(ev) {
+			if !focusChanged {
+				p.sendMouse(ev)
+			}
+		} else {
+			m.beginSelection(p, ev.x, ev.y)
+		}
+	case ev.isMotion() && m.selection != nil && m.selection.active:
+		m.updateSelection(ev.x, ev.y)
+	case ev.release:
+		if m.selection != nil && m.selection.active {
+			m.finishSelection(ev.x, ev.y)
+			m.swallowRelease = false
 			return
 		}
-		m.swallowRelease = false
-		if m.message != "" {
-			m.message, m.dirty = "", true
-		}
-		m.panes[idx].sendMouse(ev)
-	case ev.release:
 		if m.swallowRelease {
 			m.swallowRelease = false
 			return
@@ -284,6 +309,9 @@ func (m *mux) handleOutput(event paneEvent) {
 		return
 	}
 	event.pane.screen.Write(event.output)
+	if m.selection != nil && m.selection.pane == event.pane {
+		m.clearSelection()
+	}
 	m.dirty = true
 }
 
@@ -294,6 +322,7 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 	}
 	p := m.panes[m.active]
 	if kind == shellInput {
+		m.clearSelection()
 		// Typing dismisses an error covering the single shell's bottom row.
 		if len(m.panes) == 1 && m.message != "" {
 			m.message, m.dirty = "", true
@@ -308,6 +337,7 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		return
 	}
 	m.awaiting, m.message, m.dirty = false, "", true
+	m.clearSelection()
 	switch kind {
 	case commandPrefix:
 		m.awaiting = true

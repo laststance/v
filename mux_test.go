@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
@@ -516,6 +517,174 @@ func TestClickingAPaneMovesFocusAndHardwareCursorAcrossSplits(t *testing.T) {
 	}
 	if got := strings.TrimSpace(strings.Split(outer.String(), "\n")[3]); !strings.HasPrefix(got, "Ctrl+G") {
 		t.Fatalf("bottom row displays %q, want resting Ctrl+G footer", got)
+	}
+}
+
+func TestDraggingAcrossShellTextSelectsAndCopiesIt(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("copy-target")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	outer := vt.NewEmulator(41, 4)
+	defer outer.Close()
+	var keys inputDecoder
+	var frame bytes.Buffer
+	if err := m.draw(&frame); err != nil {
+		t.Fatal(err)
+	}
+	outer.Write(frame.Bytes())
+	frame.Reset()
+
+	// Act: drag left-to-right over the four cells containing "copy".
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;4;1M\x1b[<0;4;1m"), false, m.handleInput)
+	if err := m.draw(&frame); err != nil {
+		t.Fatal(err)
+	}
+	outer.Write(frame.Bytes())
+
+	// Assert
+	if !strings.Contains(mouseEnter, "\x1b[?1002h") {
+		t.Errorf("mouseEnter %q does not enable button-motion tracking", mouseEnter)
+	}
+	wantCopy := "\x1b]52;c;Y29weQ==\a" // OSC 52: base64("copy")
+	if !strings.Contains(frame.String(), wantCopy) {
+		t.Errorf("drag release frame %q does not copy %q", frame.String(), "copy")
+	}
+	if copied != "copy" {
+		t.Errorf("drag release copied %q to the system clipboard, want %q", copied, "copy")
+	}
+	for x := range 4 {
+		cell := outer.CellAt(x, 0)
+		if cell == nil {
+			t.Fatalf("outer screen has no cell at column %d", x)
+		}
+		if cell.Style.Attrs&uv.AttrReverse == 0 {
+			t.Errorf("column %d is not highlighted as selected", x)
+		}
+	}
+	if cell := outer.CellAt(4, 0); cell != nil && cell.Style.Attrs&uv.AttrReverse != 0 {
+		t.Errorf("column 4 outside the drag is highlighted")
+	}
+}
+
+func TestDraggingBackwardsAcrossLinesCopiesTextInReadingOrder(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("abc\r\ndef")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	var keys inputDecoder
+
+	// Act: drag backwards from "f" (1-based col 3, row 2) to "b" (col 2, row 1).
+	keys.feed([]byte("\x1b[<0;3;2M\x1b[<32;2;1M\x1b[<0;2;1m"), false, m.handleInput)
+
+	// Assert
+	if copied != "bc\ndef" {
+		t.Errorf("backward multi-line drag copied %q, want %q", copied, "bc\ndef")
+	}
+}
+
+func TestDraggingAcrossWideCharactersCopiesWholeGlyphs(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("日本語")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	var keys inputDecoder
+
+	// Act: drag from the second cell of 日 through the second cell of 本.
+	keys.feed([]byte("\x1b[<0;2;1M\x1b[<32;4;1M\x1b[<0;4;1m"), false, m.handleInput)
+
+	// Assert
+	if copied != "日本" {
+		t.Errorf("wide-character drag copied %q, want %q", copied, "日本")
+	}
+	var frame bytes.Buffer
+	if err := m.draw(&frame); err != nil {
+		t.Fatal(err)
+	}
+	outer := vt.NewEmulator(41, 4)
+	defer outer.Close()
+	outer.Write(frame.Bytes())
+	for _, x := range []int{0, 2} {
+		cell := outer.CellAt(x, 0)
+		if cell == nil {
+			t.Fatalf("outer screen has no cell at column %d", x)
+		}
+		if cell.Style.Attrs&uv.AttrReverse == 0 {
+			t.Errorf("wide glyph starting at column %d is not highlighted as selected", x)
+		}
+	}
+}
+
+func TestDraggingBeyondPaneEdgeClampsSelectionToOriginatingPane(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("abcdefghijklmnopqrst")
+	right.screen.WriteString("RIGHT")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	var keys inputDecoder
+
+	// Act: start in the left pane and drag deep into the right pane.
+	keys.feed([]byte("\x1b[<0;6;1M\x1b[<32;31;1M\x1b[<0;31;1m"), false, m.handleInput)
+
+	// Assert
+	if copied != "fghijklmnopqrst" {
+		t.Errorf("cross-pane drag copied %q, want only the left pane text %q", copied, "fghijklmnopqrst")
+	}
+}
+
+func TestClickingWithoutDraggingDoesNotCopyOrLeaveSelection(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("copy-target")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	var keys inputDecoder
+
+	// Act: press and release in the same cell without drag motion.
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<0;1;1m"), false, m.handleInput)
+
+	// Assert
+	if copied != "" {
+		t.Errorf("plain click copied %q, want clipboard unchanged", copied)
+	}
+	if m.selection != nil {
+		t.Errorf("plain click left selection state %#v", m.selection)
+	}
+	if m.pendingOSC52 != "" {
+		t.Errorf("plain click queued OSC 52 text %q", m.pendingOSC52)
+	}
+}
+
+func TestDraggingInMouseEnabledChildForwardsMotionInsteadOfSelecting(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	copied := ""
+	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	var keys inputDecoder
+
+	// Act: drag inside the already-focused, mouse-aware right pane.
+	keys.feed([]byte("\x1b[<0;46;3M\x1b[<32;49;3M\x1b[<0;49;3m"), false, m.handleInput)
+
+	// Assert
+	want := "\x1b[<0;5;3M\x1b[<32;8;3M\x1b[<0;8;3m"
+	if got := right.queued.String(); got != want {
+		t.Errorf("mouse-aware child received %q, want %q", got, want)
+	}
+	if copied != "" {
+		t.Errorf("mouse-aware child drag copied %q, want no selection copy", copied)
+	}
+	if m.selection != nil {
+		t.Errorf("mouse-aware child drag left selection state %#v", m.selection)
 	}
 }
 

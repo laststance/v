@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	mouseEnter = "\x1b[?1000h\x1b[?1006h"
-	mouseExit  = "\x1b[?1006l\x1b[?1000l"
+	mouseEnter = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+	mouseExit  = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
 )
 
 // palette holds the SGR parameters of v's own chrome: the pane divider and the controls row.
@@ -101,7 +101,11 @@ func (m *mux) draw(out io.Writer) error {
 			continue
 		}
 		// Each emulator renders its own attributes, Unicode cells, and alternate screen.
-		for y, content := range strings.Split(p.screen.Render(), "\n") {
+		rendered := p.screen.Render()
+		if m.selection != nil && m.selection.pane == p {
+			rendered = renderPaneWithSelection(p, m.selection)
+		}
+		for y, content := range strings.Split(rendered, "\n") {
 			if y >= height {
 				break
 			}
@@ -169,11 +173,16 @@ func (m *mux) draw(out io.Writer) error {
 			mouse = mouseExit
 		}
 	}
-	if changes.Len() == 0 && cursor == m.cursor && mouse == "" {
+	clipboard := ""
+	if m.pendingOSC52 != "" {
+		clipboard = osc52Copy(m.pendingOSC52)
+		m.pendingOSC52 = ""
+	}
+	if changes.Len() == 0 && cursor == m.cursor && mouse == "" && clipboard == "" {
 		return nil
 	}
 	m.cursor = cursor
-	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor); err != nil {
+	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor+clipboard); err != nil {
 		return err
 	}
 	m.mouseTracking = wantMouse
