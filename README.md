@@ -32,7 +32,7 @@ While the terminal is split, click any pane to focus it, or press **Ctrl+G**, re
 
 Typing `exit` in a shell also closes its pane. Other panes keep running.
 
-In Terminal.app, use **⌘V** to paste into the focused shell. While split, click any pane to focus it; hold **Fn** while dragging to select text (or **Fn+Option** for a rectangular selection), then press **⌘C**. When one pane remains, mouse reporting turns off so normal dragging selects text.
+In Terminal.app, use **⌘V** to paste into the focused shell. While split, click any pane to focus it; drag across text to select it, and releasing the mouse copies the selection automatically. Hold **Fn** while dragging only when you want Terminal.app's native selection instead (**Fn+Option** for a rectangular selection, then **⌘C**). When one pane remains, mouse reporting turns off so normal dragging selects text.
 
 ## Build
 

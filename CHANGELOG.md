@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] - 2026-12-02
+
+### Fixed
+
+- Dragging across ordinary shell text while split now highlights the selection and copies it on release through the macOS pasteboard and OSC 52; child applications that opt into mouse reporting still receive their drags.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

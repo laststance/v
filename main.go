@@ -13,7 +13,7 @@ import (
 )
 
 const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
-const terminalExit = "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+const terminalExit = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
 
 const usage = `v — side-by-side shells
 
@@ -29,7 +29,7 @@ Click a pane to focus it while split, or press Ctrl+G, release it, then press on
   Esc               Cancel
 
 You can also type exit in a shell. Closing the last pane returns to your prompt.
-In Terminal.app, hold Fn while dragging to select text while split (Fn+Option for a rectangle). Command+V pastes.
+In Terminal.app, drag across text while split to select and copy it. Command+V pastes.
 `
 
 func main() {
