@@ -830,6 +830,11 @@ func TestRepeatedBorderCharactersKeepTheirGlyph(t *testing.T) {
 			want:   "-----ab",
 		},
 		{
+			name:   "a repeat at the start of a row has nothing to repeat",
+			output: []string{"\x1b[2;1H\x1b[3bok"},
+			want:   "ok",
+		},
+		{
 			name:   "a repeat past the screen stops after one screenful",
 			output: []string{"ok\r\n─\x1b[2000000000b\x1b[H\x1b[2J\r\ndone"},
 			want:   "done",

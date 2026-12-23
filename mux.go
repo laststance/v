@@ -26,10 +26,18 @@ type mux struct {
 	previous        []string
 	cursor          string
 	mouseTracking   bool
-	swallowRelease  bool
+	grab            *mouseGrab
 	selection       *selection
 	pendingOSC52    string
 	copyToClipboard func(string)
+}
+
+// mouseGrab ties a held button to the pane it was pressed in, so that pane sees the whole drag
+// even when the pointer leaves it. handleMouse creates it on a press and drops it on the release.
+type mouseGrab struct {
+	pane     *pane
+	press    mouseEvent
+	withheld bool // the press only focused the pane so far; the app has not seen it
 }
 
 // newMux prepares the workspace using the shell chosen by the user's login environment.
@@ -133,7 +141,6 @@ func (m *mux) split() {
 	}
 	m.rememberWidths()
 	p.weight = width - 1 - right
-	m.swallowRelease = false
 	if p.focusEvents {
 		p.send([]byte(ansi.Blur))
 	}
@@ -171,8 +178,10 @@ func (m *mux) remove(index int) {
 	if m.pasteTarget == p {
 		m.pasteTarget = nil
 	}
+	if m.grab != nil && m.grab.pane == p {
+		m.grab = nil
+	}
 	m.panes = slices.Delete(m.panes, index, index+1)
-	m.swallowRelease = false
 	if len(m.panes) > 0 {
 		// A right-hand split gives its width and focus back to the pane on its left.
 		neighbor := max(0, index-1)
@@ -243,59 +252,62 @@ func (m *mux) handleMouse(ev mouseEvent) {
 	switch {
 	case ev.isPrimaryPress():
 		m.clearSelection()
+		m.grab = nil
+		if m.message != "" {
+			m.message, m.dirty = "", true
+		}
 		if idx < 0 {
-			m.swallowRelease = false
-			if m.message != "" {
-				m.message, m.dirty = "", true
-			}
 			return
 		}
 		focusChanged := idx != m.active
 		if focusChanged {
 			m.focus(idx)
-			m.message, m.dirty = "", true
-			m.swallowRelease = true
-		} else {
-			m.swallowRelease = false
-			if m.message != "" {
-				m.message, m.dirty = "", true
-			}
+			m.dirty = true
 		}
 		p := m.panes[idx]
-		if p.wantsMouse(ev) {
-			if !focusChanged {
-				p.sendMouse(ev)
-			}
-		} else {
+		if !p.wantsMouse(ev) {
 			m.beginSelection(p, ev.x, ev.y)
+			return
+		}
+		// A plain click on an unfocused pane only focuses it; a drag delivers this press late.
+		m.grab = &mouseGrab{pane: p, press: ev, withheld: focusChanged}
+		if !focusChanged {
+			p.sendMouse(ev)
 		}
 	case ev.isMotion() && m.selection != nil && m.selection.active:
 		m.updateSelection(ev.x, ev.y)
-	case ev.release:
-		if m.selection != nil && m.selection.active {
-			m.finishSelection(ev.x, ev.y)
-			m.swallowRelease = false
-			return
-		}
-		if m.swallowRelease {
-			m.swallowRelease = false
-			return
-		}
-		if idx >= 0 && idx == m.active {
-			m.panes[idx].sendMouse(ev)
-		}
+	case ev.release && m.selection != nil && m.selection.active:
+		m.finishSelection(ev.x, ev.y)
 	case ev.isWheel():
 		if idx >= 0 {
-			m.panes[idx].sendMouse(ev)
+			m.panes[idx].sendWheel(ev)
 		}
-	default:
-		if ev.isPress() {
-			m.swallowRelease = false
-		}
+	case ev.isPress():
 		if idx >= 0 && idx == m.active {
+			m.grab = &mouseGrab{pane: m.panes[idx], press: ev}
 			m.panes[idx].sendMouse(ev)
 		}
+	case m.grab != nil:
+		m.continueGrab(ev)
 	}
+}
+
+// continueGrab sends a drag or release to the pane that took the press, held inside its edges.
+func (m *mux) continueGrab(ev mouseEvent) {
+	g := m.grab
+	if ev.release {
+		m.grab = nil
+	}
+	if g.withheld {
+		if ev.release || !g.pane.wantsMouse(ev) {
+			return
+		}
+		g.withheld = false
+		g.pane.sendMouse(g.press)
+	}
+	at := panePoint(g.pane, ev.x, ev.y)
+	ev.x, ev.y = g.pane.offset+at.x, at.y
+	g.pane.sendMouse(ev)
 }
 
 // handleOutput applies data only while the originating pane still belongs to this session.
@@ -308,9 +320,17 @@ func (m *mux) handleOutput(event paneEvent) {
 		m.remove(index)
 		return
 	}
-	event.pane.screen.Write(event.output)
-	if m.selection != nil && m.selection.pane == event.pane {
-		m.clearSelection()
+	// Apps such as Claude Code redraw a spinner all the time. Keep a drag in progress, and keep
+	// the finished highlight until the text under it is no longer the text that was copied.
+	if s := m.selection; s != nil && s.pane == event.pane && !s.active {
+		start, end := s.ordered()
+		copied := selectionText(s.pane, start, end)
+		event.pane.write(event.output)
+		if selectionText(s.pane, start, end) != copied {
+			m.clearSelection()
+		}
+	} else {
+		event.pane.write(event.output)
 	}
 	m.dirty = true
 }

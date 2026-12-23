@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -35,6 +36,8 @@ type pane struct {
 	mouseAny    bool
 	mouseSGR    bool
 	focusEvents bool
+	repeated    string // the character a REP sequence repeats, set by noteRepeat for write
+	repeats     int    // how many copies write still has to print
 	stopped     chan struct{}
 	exited      chan struct{}
 	repliesDone chan struct{}
@@ -85,6 +88,7 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 		EnableMode:       func(mode ansi.Mode) { p.noteMode(mode, true) },
 		DisableMode:      func(mode ansi.Mode) { p.noteMode(mode, false) },
 	})
+	p.screen.RegisterCsiHandler('b', p.noteRepeat)
 	go p.readOutput(events)
 	go p.writeInput()
 	go p.readReplies()
@@ -102,6 +106,43 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 // windowSize translates the layout's columns and rows to a PTY window size.
 func windowSize(width, height int) *pty.Winsize {
 	return &pty.Winsize{Cols: uint16(width), Rows: uint16(height)}
+}
+
+// noteRepeat records a REP sequence (CSI Ps b) for write to print. The emulator's own handler
+// remembers only one-byte characters, so it would turn "─" plus REP into copies of an older letter.
+func (p *pane) noteRepeat(params ansi.Params) bool {
+	at := p.screen.CursorPosition()
+	x := at.X - 1
+	// A wide character leaves zero-width cells after its first cell.
+	for x > 0 && p.screen.CellAt(x, at.Y) != nil && p.screen.CellAt(x, at.Y).Width == 0 {
+		x--
+	}
+	cell := p.screen.CellAt(x, at.Y)
+	if cell == nil {
+		return true
+	}
+	count, _, _ := params.Param(0, 1)
+	// More copies than the screen has cells cannot change what is visible, only stall v.
+	p.repeated, p.repeats = cell.Content, min(max(1, count), p.screen.Width()*p.screen.Height())
+	return true
+}
+
+// write feeds shell output to the emulator, printing each REP where it occurs in the stream.
+// handleOutput calls it for every PTY read.
+func (p *pane) write(output []byte) {
+	for start, i := 0, 0; i < len(output); i++ {
+		// REP can only end at a 'b' that follows its count or "["; both may be in the previous read.
+		mayEndRepeat := output[i] == 'b' && (i == 0 || output[i-1] == '[' || output[i-1] >= '0' && output[i-1] <= '9')
+		if !mayEndRepeat && i < len(output)-1 {
+			continue
+		}
+		p.screen.Write(output[start : i+1])
+		start = i + 1
+		if p.repeats > 0 {
+			p.screen.WriteString(strings.Repeat(p.repeated, p.repeats))
+			p.repeats = 0
+		}
+	}
 }
 
 // noteDirectory follows local OSC 7 shell notifications for subsequent splits.
@@ -136,6 +177,11 @@ func (p *pane) noteMode(mode ansi.Mode, enabled bool) {
 	case ansi.ModeFocusEvent:
 		p.focusEvents = enabled
 	}
+}
+
+// capturesMouse reports whether the child program has asked for any mouse events.
+func (p *pane) capturesMouse() bool {
+	return p.mouseX10 || p.mouseNormal || p.mouseButton || p.mouseAny
 }
 
 // wantsMouse reports whether the child program in this pane has opted into this mouse event.
@@ -178,6 +224,28 @@ func (p *pane) sendMouse(ev mouseEvent) {
 		b = (b &^ mouseButtonMask) | 3
 	}
 	p.send([]byte{'\x1b', '[', 'M', b + 32, byte(localX) + 33, byte(localY) + 33})
+}
+
+// sendWheel forwards a wheel tick to an app that reads the mouse. For a full-screen app that does
+// not, it sends an arrow key, as Terminal.app does when no program captures the mouse.
+func (p *pane) sendWheel(ev mouseEvent) {
+	if p.capturesMouse() || !p.screen.IsAltScreen() {
+		p.sendMouse(ev)
+		return
+	}
+	arrow := byte('A')
+	switch ev.button & (mouseWheelBit | mouseButtonMask) {
+	case mouseWheelBit:
+	case mouseWheelBit | 1:
+		arrow = 'B'
+	default: // horizontal wheel
+		return
+	}
+	introducer := byte('[')
+	if p.cursorKeys {
+		introducer = 'O'
+	}
+	p.send([]byte{'\x1b', introducer, arrow})
 }
 
 // readOutput sends independent PTY reads to the compositor in arrival order.

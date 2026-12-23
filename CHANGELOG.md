@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.2] - 2026-12-23
+
+### Fixed
+
+- Dragging to copy now works while the program in the pane keeps redrawing, as Claude Code does while it works. The highlight stays until the selected text changes.
+- Borders and blocks drawn with the terminal's repeat sequence keep their glyph. Claude Code's `─────` could show as `─nnnn`.
+- A drag that starts in a program that reads the mouse stays with that program until you release the button, even outside its pane. A drag that starts on an unfocused pane now reaches the program from its first press.
+- The last remaining pane keeps mouse reporting while its program asks for it, so btop and Warp Agent CLI stay clickable.
+- While split, the wheel scrolls full-screen programs that do not read the mouse, such as `less`, Vim, and Emacs with default settings.
+
 ## [0.3.1] - 2026-12-02
 
 ### Fixed

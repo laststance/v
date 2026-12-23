@@ -164,7 +164,8 @@ func (m *mux) draw(out io.Writer) error {
 	if !p.screen.CursorHidden() {
 		cursor += "\x1b[?25h"
 	}
-	wantMouse := m.splitVisible()
+	// A lone shell keeps the terminal's native selection; a lone app that asks for the mouse gets it.
+	wantMouse := m.splitVisible() || p.capturesMouse()
 	mouse := ""
 	if wantMouse != m.mouseTracking {
 		if wantMouse {
