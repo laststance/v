@@ -802,3 +802,235 @@ func TestLegacyX10ChildMouseForwardingPreservesRawBytesPastColumn95(t *testing.T
 		t.Fatalf("X10 bytes = %x, want %x", got, want)
 	}
 }
+
+func TestRepeatedBorderCharactersKeepTheirGlyph(t *testing.T) {
+	cases := []struct {
+		name   string
+		output []string
+		want   string
+	}{
+		{
+			name:   "a border after text does not turn into the last letter of that text",
+			output: []string{"ok\r\n─\x1b[9b"},
+			want:   "──────────",
+		},
+		{
+			name:   "a repeat split across two reads",
+			output: []string{"ok\r\n█\x1b[", "4b!"},
+			want:   "█████!",
+		},
+		{
+			name:   "a wide character",
+			output: []string{"ok\r\n日\x1b[2b"},
+			want:   "日日日",
+		},
+		{
+			name:   "an ASCII character",
+			output: []string{"ok\r\n-\x1b[4bab"},
+			want:   "-----ab",
+		},
+		{
+			name:   "a repeat past the screen stops after one screenful",
+			output: []string{"ok\r\n─\x1b[2000000000b\x1b[H\x1b[2J\r\ndone"},
+			want:   "done",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			m := newMux(81, 6)
+			m.shell = "/bin/sh"
+			defer m.shutdown()
+			if err := m.start(); err != nil {
+				t.Fatal(err)
+			}
+			outer := vt.NewEmulator(81, 6)
+			defer outer.Close()
+
+			// Act
+			for _, output := range tc.output {
+				m.handleOutput(paneEvent{pane: m.panes[0], output: []byte(output)})
+			}
+			if err := m.draw(outer); err != nil {
+				t.Fatal(err)
+			}
+
+			// Assert
+			left, _, _ := strings.Cut(strings.Split(outer.String(), "\n")[1], "│")
+			if got := strings.TrimRight(left, " "); got != tc.want {
+				t.Errorf("second row displays %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDragLeavingAMouseAppPaneStillEndsInThatApp(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0, mouseButton: true, mouseSGR: true}
+	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act: press in the focused right pane, then move over the left pane and release on the controls row.
+	keys.feed([]byte("\x1b[<0;46;3M\x1b[<32;10;3M\x1b[<0;10;6m"), false, m.handleInput)
+
+	// Assert: the app sees the pointer stop at its nearest edge and the button come up.
+	if got, want := right.queued.String(), "\x1b[<0;5;3M\x1b[<32;1;3M\x1b[<0;1;5m"; got != want {
+		t.Errorf("app that owns the drag received %q, want %q", got, want)
+	}
+	if got := left.queued.String(); got != "" {
+		t.Errorf("pane the pointer passed over received %q, want nothing", got)
+	}
+}
+
+func TestDragStartingOnAnUnfocusedMouseAppReachesItWhole(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	m := &mux{columns: 81, rows: 6, active: 0, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<0;46;3M\x1b[<32;49;3M\x1b[<0;49;3m"), false, m.handleInput)
+
+	// Assert
+	if got, want := right.queued.String(), "\x1b[<0;5;3M\x1b[<32;8;3M\x1b[<0;8;3m"; got != want {
+		t.Errorf("app received %q, want the whole drag %q", got, want)
+	}
+}
+
+func TestDragStartingOnTheDividerSendsNothingToAMouseApp(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act: press on the divider (1-based column 41), then drag into the right pane.
+	keys.feed([]byte("\x1b[<0;41;3M\x1b[<32;49;3M\x1b[<0;49;3m"), false, m.handleInput)
+
+	// Assert
+	if got := right.queued.String(); got != "" {
+		t.Errorf("app received %q without a press, want nothing", got)
+	}
+}
+
+func TestLastPaneKeepsTheMouseOnlyWhileItsAppAsksForIt(t *testing.T) {
+	// Arrange
+	m := newMux(81, 6)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	draw := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := m.draw(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	app := m.panes[0]
+	m.handleOutput(paneEvent{pane: app, output: []byte("\x1b[?1002h\x1b[?1006h")})
+	draw()
+
+	// Act: close the other pane.
+	m.handleInput(focusRight, nil)
+	m.handleInput(closePane, nil)
+
+	// Assert
+	if frame := draw(); strings.Contains(frame, mouseExit) {
+		t.Errorf("closing the other pane took the mouse away from the app: %q", frame)
+	}
+
+	// Act: the app stops asking for the mouse, as it does when it quits.
+	m.handleOutput(paneEvent{pane: app, output: []byte("\x1b[?1002l\x1b[?1006l")})
+
+	// Assert
+	if frame := draw(); !strings.Contains(frame, mouseExit) {
+		t.Errorf("shell prompt keeps mouse reporting on, so native selection stays blocked: %q", frame)
+	}
+}
+
+func TestDragCopiesWhileOtherRowsKeepUpdating(t *testing.T) {
+	// Arrange
+	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left.screen.WriteString("copy-target")
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	outer := vt.NewEmulator(41, 4)
+	defer outer.Close()
+	var keys inputDecoder
+	highlighted := func() bool {
+		t.Helper()
+		if err := m.draw(outer); err != nil {
+			t.Fatal(err)
+		}
+		return outer.CellAt(0, 0).Style.Attrs&uv.AttrReverse != 0
+	}
+
+	// Act: a spinner on the last row redraws in the middle of the drag.
+	keys.feed([]byte("\x1b[<0;1;1M"), false, m.handleInput)
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[3;1Hworking.")})
+	keys.feed([]byte("\x1b[<32;4;1M"), false, m.handleInput)
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[3;1Hworking..")})
+	keys.feed([]byte("\x1b[<0;4;1m"), false, m.handleInput)
+
+	// Assert
+	if copied != "copy" {
+		t.Errorf("drag copied %q, want %q", copied, "copy")
+	}
+
+	// Act: the spinner redraws again after the copy.
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[3;1Hworking...")})
+
+	// Assert
+	if !highlighted() {
+		t.Error("highlight disappeared although the selected text did not change")
+	}
+
+	// Act: the selected text itself changes.
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[1;1Hnew text")})
+
+	// Assert
+	if highlighted() {
+		t.Error("highlight stayed on text that is no longer the copied text")
+	}
+}
+
+func TestWheelScrollsFullScreenAppsThatDoNotReadTheMouse(t *testing.T) {
+	cases := []struct {
+		name  string
+		modes string
+		want  string
+	}{
+		{name: "full-screen app gets arrow keys", modes: "\x1b[?1049h", want: "\x1b[A\x1b[B"},
+		{name: "full-screen app in application cursor mode", modes: "\x1b[?1049h\x1b[?1h", want: "\x1bOA\x1bOB"},
+		{name: "mouse app gets the wheel report", modes: "\x1b[?1049h\x1b[?1000h\x1b[?1006h", want: "\x1b[<64;5;2M\x1b[<65;5;2M"},
+		{name: "shell prompt gets nothing, so history does not move", modes: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
+			right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+			left.screen.SetCallbacks(vt.Callbacks{
+				EnableMode:  func(mode ansi.Mode) { left.noteMode(mode, true) },
+				DisableMode: func(mode ansi.Mode) { left.noteMode(mode, false) },
+			})
+			left.screen.WriteString(tc.modes)
+			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}}
+			var keys inputDecoder
+
+			// Act: one tick up, one tick down over the left pane.
+			keys.feed([]byte("\x1b[<64;5;2M\x1b[<65;5;2M"), false, m.handleInput)
+
+			// Assert
+			if got := left.queued.String(); got != tc.want {
+				t.Errorf("app received %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
