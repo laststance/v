@@ -6,6 +6,10 @@
 
 Run `v` at a shell prompt to open two independent shells side by side in the current terminal tab. Both start in the current directory using `$SHELL`. Closing the last pane returns to the original prompt.
 
+<p align="center">
+  <img src=".github/assets/v-demo.gif" alt="v in Terminal.app: Claude Code writes main.go in the left pane while Neovim shows the file in the right pane" width="830">
+</p>
+
 ## Install
 
 With Go 1.26 or later, run:
