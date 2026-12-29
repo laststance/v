@@ -590,6 +590,10 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		if len(m.panes) == 1 && m.message != "" {
 			m.message, m.dirty = "", true
 		}
+		if bytes.IndexByte(data, '\r') >= 0 && !p.screen.IsAltScreen() {
+			// Enter may start a program that asks for the colors. macOS can change them at any time.
+			m.askColors, m.dirty = true, true
+		}
 		leftHistory := m.showLatest(p)
 		// Esc only leaves the history. Claude Code would stop its work, which nobody wants from that.
 		if !leftHistory || string(data) != "\x1b" {

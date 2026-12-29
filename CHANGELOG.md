@@ -24,7 +24,7 @@
 - After Ctrl+G, a key that `v` does not use no longer types stray characters into the program.
 - The last line of output no longer disappears when a narrow pane gets wide again.
 - Ctrl+G then `s` opens the new shell in the current directory with zsh too, and also when that directory was deleted.
-- Neovim picks the right light or dark theme after the window changed its colors.
+- A program that starts after the window changed its colors, such as Neovim, picks the right light or dark theme.
 - Rows no longer go blank for a moment while htop or btop redraws.
 - The key names after Ctrl+G and messages such as `No room to split` can be read on a light background.
 

@@ -2049,6 +2049,9 @@ func TestHostColorsAreAskedForAgain(t *testing.T) {
 			m.handleInput(windowBlurred, nil)
 			m.handleInput(windowFocused, nil)
 		}},
+		{name: "when Enter may start a program", act: func(m *mux, _ *pane) {
+			m.handleInput(shellInput, []byte("nvim\r"))
+		}},
 		{name: "when a program asks for the background", act: func(m *mux, p *pane) {
 			m.handleOutput(paneEvent{pane: p, output: []byte("\x1b]11;?\a")})
 		}},
