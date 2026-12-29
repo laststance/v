@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image/color"
 	"io"
 	"os"
@@ -277,7 +278,7 @@ func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 	keys.feed([]byte("\a"), false, m.handleInput)
 
 	// Assert
-	awaiting := " ←/→ focus  s split  -/+ width  x close" + strings.Repeat(" ", 31) + "│"
+	awaiting := " ←/→ focus  s split  -/+ width  x close  ↑/↓ scroll" + strings.Repeat(" ", 19) + "│"
 	if got := drawBottomRow(); got != awaiting {
 		t.Errorf("bottom row after Ctrl+G displays %q, want %q", got, awaiting)
 	}
@@ -340,7 +341,7 @@ func TestSingleShellCtrlGListsOnlyUsableKeysUntilEsc(t *testing.T) {
 	keys.feed([]byte("\a"), false, m.handleInput)
 
 	// Assert
-	if got, want := drawBottomRow(), " s split  x close"; got != want {
+	if got, want := drawBottomRow(), " s split  x close  ↑/↓ scroll"; got != want {
 		t.Errorf("bottom row after Ctrl+G displays %q, want %q", got, want)
 	}
 
@@ -934,6 +935,9 @@ func TestDragStartingOnTheDividerSendsNothingToAMouseApp(t *testing.T) {
 	if got := right.queued.String(); got != "" {
 		t.Errorf("app received %q without a press, want nothing", got)
 	}
+	if m.selection != nil {
+		t.Error("v selects text in the pane of a program that reads the mouse itself")
+	}
 }
 
 func TestLastPaneKeepsTheMouseOnlyWhileItsAppAsksForIt(t *testing.T) {
@@ -1466,5 +1470,788 @@ func TestCopyAndBellSentRightBeforeTheLastShellExitsAreKept(t *testing.T) {
 	}
 	if got, want := m.hostSignals(), "\x1b]52;c;aGVsbG8=\a\a"; got != want {
 		t.Errorf("host receives %q after the last shell exits, want %q", got, want)
+	}
+}
+
+// twoPanes returns a mux with two shell panes of the given size and the list of what it copied.
+func twoPanes(t *testing.T, width, height int) (m *mux, left, right *pane, copies *[]string) {
+	t.Helper()
+	left, right = newProgramPane(t, width, height, 0), newProgramPane(t, width, height, width+1)
+	copies = &[]string{}
+	m = &mux{
+		columns: 2*width + 1, rows: height + 1, panes: []*pane{left, right},
+		copyToClipboard: func(text string) { *copies = append(*copies, text) },
+	}
+	return m, left, right, copies
+}
+
+// screenOf draws the current frame into a fresh terminal and returns its rows.
+func screenOf(t *testing.T, m *mux) []string {
+	t.Helper()
+	outer := cvt.NewEmulator(m.columns, m.rows)
+	defer outer.Close()
+	outer.Write([]byte(terminalEnter))
+	m.previous, m.cursor = nil, ""
+	if err := m.draw(outer); err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(outer.String(), "\n")
+	for len(rows) < m.rows {
+		rows = append(rows, "")
+	}
+	return rows
+}
+
+func TestDragStaysOnItsTextWhileThePaneScrolls(t *testing.T) {
+	// Arrange: a full pane that keeps printing, like a build or Claude Code while it writes.
+	m, left, _, copies := twoPanes(t, 20, 4)
+	m.handleOutput(paneEvent{pane: left, output: []byte("row 1\r\nrow 2\r\nrow 3\r\nrow 4")})
+	var keys inputDecoder
+
+	// Act: press on row 2, let two rows scroll by, and release at the end of the row now third from the top.
+	keys.feed([]byte("\x1b[<0;1;2M"), false, m.handleInput)
+	m.handleOutput(paneEvent{pane: left, output: []byte("\r\nrow 5\r\nrow 6")})
+	keys.feed([]byte("\x1b[<32;4;3M\x1b[<32;5;3M\x1b[<0;5;3m"), false, m.handleInput)
+
+	// Assert: the copy starts at the row under the press, although it has left the screen.
+	if want := []string{"row 2\nrow 3\nrow 4\nrow 5"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+}
+
+func TestDragStaysOnItsTextInAPaneWithALongHistory(t *testing.T) {
+	// Arrange: more output than the pane keeps, so old lines are dropped all the time.
+	m, left, _, copies := twoPanes(t, 20, 4)
+	for range 40 {
+		m.handleOutput(paneEvent{pane: left, output: []byte(strings.Repeat("old line\r\n", 500))})
+	}
+	m.handleOutput(paneEvent{pane: left, output: []byte("pressed here\r\n\r\n")})
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<0;1;2M"), false, m.handleInput)
+	for range 20 {
+		m.handleOutput(paneEvent{pane: left, output: []byte(strings.Repeat("x\r\n", 30))})
+	}
+	keys.feed([]byte("\x1b[<0;1;1m"), false, m.handleInput)
+
+	// Assert
+	if len(*copies) != 1 || !strings.HasPrefix((*copies)[0], "pressed here\n\nx\nx") {
+		t.Errorf("copied %.60q, want text that starts at the pressed row", *copies)
+	}
+}
+
+func TestDragOverAWrappedLineCopiesItWithoutExtraNewlines(t *testing.T) {
+	// Arrange: the command takes two rows, and a space falls on the wrap.
+	m, left, _, copies := twoPanes(t, 20, 5)
+	m.handleOutput(paneEvent{pane: left, output: []byte("docker run --rm -it  -p 8080:80 nginx\r\nnext  \r\n")})
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;10;3M\x1b[<0;10;3m"), false, m.handleInput)
+
+	// Assert
+	if want := []string{"docker run --rm -it  -p 8080:80 nginx\nnext"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+}
+
+func TestDragToTheBottomOfAPaneCopiesNoEmptyRowsAfterTheText(t *testing.T) {
+	// Arrange
+	m, left, _, copies := twoPanes(t, 20, 10)
+	m.handleOutput(paneEvent{pane: left, output: []byte("first\r\n\r\nsecond\r\n")})
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;20;10M\x1b[<0;20;10m"), false, m.handleInput)
+
+	// Assert: the empty row between the two lines stays.
+	if want := []string{"first\n\nsecond"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+}
+
+// Inside herdr a lost release costs two events: herdr then keeps the next press to itself.
+func TestDragAfterALostButtonReleaseCopiesItsOwnText(t *testing.T) {
+	cases := []struct {
+		name string
+		next string // what the host sends after the lost release
+		want []string
+	}{
+		{name: "a drag in another place", next: "\x1b[<35;5;2M\x1b[<35;1;2M\x1b[<32;2;2M\x1b[<32;6;2M\x1b[<0;6;2m", want: []string{"first", "second"}},
+		{name: "a key, then a drag", next: "a\x1b[<35;1;2M\x1b[<32;2;2M\x1b[<32;6;2M\x1b[<0;6;2m", want: []string{"first", "second"}},
+		{name: "a click below the text", next: "\x1b[<35;3;4M\x1b[<0;3;4m", want: []string{"first"}},
+		{name: "a drag whose press does arrive", next: "\x1b[<35;1;2M\x1b[<0;1;2M\x1b[<32;6;2M\x1b[<0;6;2m", want: []string{"first", "second"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: a drag over "first" whose release never comes.
+			m, left, _, copies := twoPanes(t, 20, 5)
+			m.handleOutput(paneEvent{pane: left, output: []byte("first\r\nsecond\r\n")})
+			var keys inputDecoder
+			keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;5;1M"), false, m.handleInput)
+
+			// Act
+			keys.feed([]byte(tc.next), false, m.handleInput)
+
+			// Assert
+			if !slices.Equal(*copies, tc.want) {
+				t.Errorf("copied %q, want %q", *copies, tc.want)
+			}
+		})
+	}
+}
+
+func TestClickAfterALostButtonReleaseStillFocusesThePane(t *testing.T) {
+	// Arrange
+	m, _, _, _ := twoPanes(t, 20, 5)
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;5;1M"), false, m.handleInput)
+
+	// Act: the pointer moves to the right pane, and only the release of the click arrives.
+	keys.feed([]byte("\x1b[<35;30;2M\x1b[<0;30;2m"), false, m.handleInput)
+
+	// Assert
+	if m.active != 1 {
+		t.Errorf("pane %d has the focus, want the clicked pane 1", m.active)
+	}
+}
+
+func TestReleaseThatHerdrMakesUpClicksNothing(t *testing.T) {
+	// Arrange: a drag in the left pane loses its release, and the pointer ends up over the right pane.
+	m, _, right, copies := twoPanes(t, 20, 5)
+	right.write([]byte("\x1b[?1000h\x1b[?1006h"))
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;5;1M\x1b[<35;30;3M"), false, m.handleInput)
+
+	// Act: the window loses the focus, so herdr sends the release it still owed, from the end of the drag.
+	keys.feed([]byte("\x1b[<0;25;1m\x1b[O"), false, m.handleInput)
+
+	// Assert
+	if m.active != 0 {
+		t.Errorf("pane %d has the focus, want pane 0, where the person types", m.active)
+	}
+	if got := received(right); got != "" {
+		t.Errorf("program received the click %q that nobody made", got)
+	}
+	if len(*copies) != 0 {
+		t.Errorf("copied %q from empty rows, want nothing", *copies)
+	}
+}
+
+func TestMouseAppHearsTheReleaseThatGotLost(t *testing.T) {
+	// Arrange
+	app := newProgramPane(t, 40, 5, 0)
+	m := &mux{columns: 40, rows: 5, panes: []*pane{app}}
+	app.write([]byte("\x1b[?1002h\x1b[?1006h"))
+	var keys inputDecoder
+
+	// Act: press, drag, lose the release, then move with no button down.
+	keys.feed([]byte("\x1b[<0;5;3M\x1b[<32;9;3M\x1b[<35;20;1M"), false, m.handleInput)
+
+	// Assert
+	if got, want := received(app), "\x1b[<0;5;3M\x1b[<32;9;3M\x1b[<0;9;3m"; got != want {
+		t.Errorf("program received %q, want %q", got, want)
+	}
+}
+
+func TestStrayReleaseWithoutALostDragClicksNothing(t *testing.T) {
+	// Arrange
+	app := newProgramPane(t, 40, 5, 0)
+	m := &mux{columns: 40, rows: 5, panes: []*pane{app}}
+	app.write([]byte("\x1b[?1000h\x1b[?1006h"))
+	var keys inputDecoder
+
+	// Act: a button that went down in another window comes up here.
+	keys.feed([]byte("\x1b[<35;5;3M\x1b[<0;5;3m"), false, m.handleInput)
+
+	// Assert
+	if got := received(app); got != "" {
+		t.Errorf("program received %q, want nothing", got)
+	}
+}
+
+func TestHighlightIsCopiedOnceThePointerRests(t *testing.T) {
+	// Arrange: a drag whose release never comes, and no further input.
+	m, left, _, copies := twoPanes(t, 20, 5)
+	m.handleOutput(paneEvent{pane: left, output: []byte("copy-target and more")})
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;4;1M"), false, m.handleInput)
+
+	// Act
+	m.copyRestingDrag()
+
+	// Assert
+	if want := []string{"copy"}; !slices.Equal(*copies, want) {
+		t.Fatalf("copied %q, want %q", *copies, want)
+	}
+
+	// Act: the button was still down, the drag goes on, and the release arrives.
+	keys.feed([]byte("\x1b[<32;11;1M"), false, m.handleInput)
+	m.copyRestingDrag()
+	keys.feed([]byte("\x1b[<0;11;1m"), false, m.handleInput)
+
+	// Assert: the whole drag is copied, and only once.
+	if want := []string{"copy", "copy-target"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+}
+
+func TestDragGoesOnWhenAnotherPaneClosesDuringIt(t *testing.T) {
+	cases := []struct {
+		name      string
+		output    string
+		want      string
+		wantEnded bool // whether the closing pane ends the drag
+	}{
+		{name: "text that stays in place", output: "\x1b[H\x1b[2JDRAGME and the rest", want: "DRAGME and"},
+		// 45 letters take two rows in the narrow pane and one in the wide one.
+		{name: "text that moves copies what the drag held", output: "\x1b[H\x1b[2J" + strings.Repeat("w", 45) + "\r\nDRAGME", want: "DRAGME", wantEnded: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			m := newMux(81, 6)
+			m.shell = "/bin/sh"
+			defer m.shutdown()
+			if err := m.start(); err != nil {
+				t.Fatal(err)
+			}
+			var copies []string
+			m.copyToClipboard = func(text string) { copies = append(copies, text) }
+			left, right := m.panes[0], m.panes[1]
+			m.handleOutput(paneEvent{pane: left, output: []byte(tc.output)})
+			var keys inputDecoder
+			row := strings.Count(tc.output, "\n")*2 + 1
+			keys.feed([]byte(fmt.Sprintf("\x1b[<0;1;%dM\x1b[<32;6;%dM", row, row)), false, m.handleInput)
+
+			var frame bytes.Buffer
+			draw := func() string {
+				t.Helper()
+				frame.Reset()
+				if err := m.draw(&frame); err != nil {
+					t.Fatal(err)
+				}
+				return frame.String()
+			}
+			draw()
+
+			// Act: the other shell exits, then the button comes up further right.
+			m.handleOutput(paneEvent{pane: right, exited: true})
+			closed := draw()
+			keys.feed([]byte(fmt.Sprintf("\x1b[<32;10;%dM\x1b[<0;10;%dm", row, row)), false, m.handleInput)
+
+			// Assert
+			if want := []string{tc.want}; !slices.Equal(copies, want) {
+				t.Errorf("copied %q, want %q", copies, want)
+			}
+			if stopped := strings.Contains(closed, mouseExit); stopped != tc.wantEnded {
+				t.Errorf("mouse reports stop with the closing pane: %v, want %v", stopped, tc.wantEnded)
+			}
+			if after := closed + draw(); !strings.Contains(after, mouseExit) {
+				t.Error("the last shell keeps mouse reporting on after the drag, so native selection stays blocked")
+			}
+		})
+	}
+}
+
+func TestDragThatStartsOnTheDividerSelectsFromTheEdgeOfThePaneItEnters(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "into the right pane", input: "\x1b[<0;21;1M\x1b[<32;22;1M\x1b[<32;31;1M\x1b[<0;31;1m", want: "right text"},
+		{name: "into the right pane, fast", input: "\x1b[<0;21;1M\x1b[<32;31;1M\x1b[<0;31;1m", want: "right text"},
+		{name: "into the left pane", input: "\x1b[<0;21;1M\x1b[<32;17;1M\x1b[<0;17;1m", want: "edge"},
+		{name: "up from the controls row", input: "\x1b[<0;25;6M\x1b[<32;22;1M\x1b[<0;22;1m", want: "right text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			m, left, right, copies := twoPanes(t, 20, 5)
+			m.handleOutput(paneEvent{pane: left, output: []byte("text up to its  edge")})
+			m.handleOutput(paneEvent{pane: right, output: []byte("right text")})
+			var keys inputDecoder
+
+			// Act
+			keys.feed([]byte(tc.input), false, m.handleInput)
+
+			// Assert
+			if want := []string{tc.want}; !slices.Equal(*copies, want) {
+				t.Errorf("copied %q, want %q", *copies, want)
+			}
+		})
+	}
+}
+
+func TestPointerMovementReachesTheProgramUnderItWhenItAsksForIt(t *testing.T) {
+	// Arrange: only the right program asks for all motion, as Warp and Emacs do for their menus.
+	m, left, right, _ := twoPanes(t, 20, 5)
+	left.write([]byte("\x1b[?1002h\x1b[?1006h"))
+	right.write([]byte("\x1b[?1003h\x1b[?1006h"))
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<35;5;2M\x1b[<35;25;3M"), false, m.handleInput)
+
+	// Assert
+	if !strings.Contains(mouseEnter, "\x1b[?1003h") {
+		t.Errorf("v asks the host for %q, which leaves out movement with no button down", mouseEnter)
+	}
+	if got, want := received(right), "\x1b[<35;4;3M"; got != want {
+		t.Errorf("program under the pointer received %q, want %q", got, want)
+	}
+	if got := received(left); got != "" {
+		t.Errorf("program that asked only for drags received %q, want nothing", got)
+	}
+}
+
+func TestLatePressReachesTheProgramBeforeTheMotion(t *testing.T) {
+	// Arrange: a real pipe in place of the PTY, to see the separate writes.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	m, _, right, _ := twoPanes(t, 20, 5)
+	right.write([]byte("\x1b[?1002h\x1b[?1006h"))
+	right.master, right.stopped, right.wakeWriter = writer, make(chan struct{}), make(chan struct{}, 1)
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;25;3M\x1b[<32;28;3M\x1b[<0;28;3m"), false, m.handleInput)
+
+	// Act
+	go right.writeInput()
+	defer close(right.stopped)
+	read := func() string {
+		t.Helper()
+		reader.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 256)
+		n, err := reader.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(buf[:n])
+	}
+
+	// Assert
+	if got, want := read(), "\x1b[<0;4;3M"; got != want {
+		t.Errorf("first read holds %q, want only the press %q", got, want)
+	}
+	if got, want := read(), "\x1b[<32;7;3M\x1b[<0;7;3m"; got != want {
+		t.Errorf("second read holds %q, want %q", got, want)
+	}
+}
+
+func TestWheelShowsShellOutputThatScrolledOff(t *testing.T) {
+	// Arrange
+	m, left, _, copies := twoPanes(t, 20, 4)
+	m.handleOutput(paneEvent{pane: left, output: []byte("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven")})
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<64;5;2M"), false, m.handleInput)
+
+	// Assert
+	rows := screenOf(t, m)
+	if got, want := strings.Fields(rows[0])[0], "one"; got != want {
+		t.Errorf("first row starts with %q after one wheel tick up, want %q", got, want)
+	}
+	if !strings.Contains(rows[0], "[3/3]│") {
+		t.Errorf("first row is %q, want the position [3/3] at the pane's right edge", rows[0])
+	}
+
+	// Act: new output arrives, and a drag copies from the old rows.
+	m.handleOutput(paneEvent{pane: left, output: []byte("\r\neight")})
+	keys.feed([]byte("\x1b[<0;1;2M\x1b[<32;5;3M\x1b[<0;5;3m"), false, m.handleInput)
+
+	// Assert: the view and the copy stay on the rows the person reads.
+	if want := []string{"two\nthree"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q from the history, want %q", *copies, want)
+	}
+
+	// Act: typing goes back to the prompt.
+	keys.feed([]byte("l"), false, m.handleInput)
+
+	// Assert
+	if got := screenOf(t, m); !strings.HasPrefix(got[3], "eight") || strings.Contains(got[0], "[") {
+		t.Errorf("screen after typing is %q, want the latest output and no position", got)
+	}
+}
+
+func TestCtrlGUpAndDownPageThroughTheHistoryOfTheLastPane(t *testing.T) {
+	// Arrange: with one pane left the wheel belongs to the terminal.
+	shell := newProgramPane(t, 20, 4, 0)
+	m := &mux{columns: 20, rows: 4, panes: []*pane{shell}}
+	m.handleOutput(paneEvent{pane: shell, output: []byte("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9")})
+	var keys inputDecoder
+
+	// Act & Assert
+	keys.feed([]byte("\a\x1b[A"), false, m.handleInput)
+	if got := screenOf(t, m)[1]; got != "4" {
+		t.Errorf("second row is %q after Ctrl+G Up, want %q", got, "4")
+	}
+	keys.feed([]byte("\a\x1bOB"), false, m.handleInput)
+	if got := screenOf(t, m)[3]; got != "9" {
+		t.Errorf("last row is %q after Ctrl+G Down, want %q", got, "9")
+	}
+}
+
+func TestCharactersSplitAcrossReadsStayWhole(t *testing.T) {
+	cases := []struct {
+		name   string
+		output []string
+		want   string
+	}{
+		{name: "combining dakuten in the next read", output: []string{"か", "\u3099!"}, want: "か\u3099!"},
+		{name: "one character cut in the middle", output: []string{"a\xe6\x97", "\xa5b"}, want: "a日b"},
+		{name: "mark cut in the middle", output: []string{"か\xe3\x82", "\x99!"}, want: "か\u3099!"},
+		{name: "emoji family one part at a time", output: []string{"👨", "\u200d", "👩", "\u200d👧", "!"}, want: "👨\u200d👩\u200d👧!"},
+		{name: "flag in two reads", output: []string{"🇯", "🇵🇯🇵"}, want: "🇯🇵🇯🇵"},
+		{name: "accent after a letter in the last column", output: []string{"123456789e", "\u0301"}, want: "123456789e\u0301"},
+		{name: "mark after a wide character in the last columns", output: []string{"12345678か", "\u3099"}, want: "12345678か\u3099"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			p := newProgramPane(t, 10, 2, 0)
+
+			// Act
+			for _, output := range tc.output {
+				p.write([]byte(output))
+			}
+
+			// Assert
+			if got := strings.TrimRight(p.screen.String(), "\n"); got != tc.want {
+				t.Errorf("pane shows %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHalfWidthKanaWithAMarkTakesTwoCells(t *testing.T) {
+	// Arrange
+	m, left, _, copies := twoPanes(t, 40, 3)
+	var keys inputDecoder
+
+	// Act: drag over the last word, where a terminal shows it.
+	m.handleOutput(paneEvent{pane: left, output: []byte("| ｻｰﾊﾞｰ ﾊﾟ | STATUS=OK |")})
+	keys.feed([]byte("\x1b[<0;14;1M\x1b[<32;22;1M\x1b[<0;22;1m"), false, m.handleInput)
+
+	// Assert
+	if want := []string{"STATUS=OK"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+	if got := left.screen.CursorPosition().X; got != 24 {
+		t.Errorf("cursor is in column %d, want 24", got)
+	}
+}
+
+func TestClearedTextStaysAwayAfterThePaneGetsShorterAndTaller(t *testing.T) {
+	for _, clearing := range []string{"\x1b[H\x1b[2J", "\x1b[3J\x1b[H\x1b[2J", "\x1b[H\x1b[J", "\x1b[H\x1b[2;J"} {
+		t.Run(strings.ReplaceAll(clearing, "\x1b", "ESC "), func(t *testing.T) {
+			// Arrange
+			p := newProgramPane(t, 20, 8, 0)
+			p.write([]byte("OLD 1\r\nOLD 2\r\nOLD 3 is long enough to wrap\r\nOLD 4\r\n"))
+			p.write([]byte(clearing))
+			p.write([]byte("new 1\r\nnew 2\r\nnew 3\r\nnew 4\r\nnew 5\r\nnew 6\r\nnew 7\r\nnew 8"))
+
+			// Act
+			p.screen.Resize(20, 3)
+			p.screen.Resize(20, 12)
+
+			// Assert
+			want := "new 1\nnew 2\nnew 3\nnew 4\nnew 5\nnew 6\nnew 7\nnew 8"
+			if got := strings.TrimRight(p.screen.String(), "\n"); got != want {
+				t.Errorf("pane shows %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestClearingInTheMiddleOfAWrappedLineDoesNotJoinItToNewOutput(t *testing.T) {
+	// Arrange: the first half of a long line is above the screen, the second half on it.
+	p := newProgramPane(t, 10, 3, 0)
+	p.write([]byte("top\r\nabcdefghijKLMNO\r\nx\r\ny"))
+
+	// Act
+	p.write([]byte("\x1b[H\x1b[2Jnew"))
+	p.screen.Resize(30, 3)
+
+	// Assert
+	if got := strings.TrimRight(p.screen.String(), "\n"); got != "new" {
+		t.Errorf("pane shows %q, want only the new output", got)
+	}
+}
+
+func TestOutputStaysWhenAPromptThatWrappedGetsRoomAgain(t *testing.T) {
+	// Arrange: a prompt of 16 cells wraps once the pane is 10 columns wide.
+	p := newProgramPane(t, 30, 6, 0)
+	p.write([]byte("result 3: FAILED\r\nuser@mac (main) >"))
+
+	// Act: what zsh does on a size change: go to the start of its row, erase, and print the prompt again.
+	p.screen.Resize(12, 6)
+	p.write([]byte("\r\x1b[Juser@mac (main) >"))
+	p.screen.Resize(40, 6)
+	p.write([]byte("\r\x1b[A\x1b[Juser@mac (main) >"))
+
+	// Assert
+	if got := p.screen.String(); !strings.Contains(got, "result 3: FAILED") {
+		t.Errorf("pane shows %q, want the last line of output kept", got)
+	}
+}
+
+func TestFocusedPaneSetsTheWindowTitleAndCursorShape(t *testing.T) {
+	// Arrange
+	m, left, right, _ := twoPanes(t, 20, 4)
+	frame := func() string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := m.draw(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	m.handleOutput(paneEvent{pane: right, output: []byte("\x1b]2;right title\a\x1b[4 q")})
+	if first := frame(); strings.Contains(first, "right title") || strings.Contains(first, " q") {
+		t.Errorf("frame %q shows the state of a pane without the focus", first)
+	}
+
+	// Act: Neovim in the focused pane enters Insert mode.
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b]0;left\x07\x1b[6 q")})
+
+	// Assert
+	if got := frame(); !strings.Contains(got, titleSave+"\x1b]0;left\a") || !strings.Contains(got, "\x1b[6 q") {
+		t.Errorf("frame %q lacks the title or the bar cursor of the focused pane", got)
+	}
+	m.handleOutput(paneEvent{pane: left, output: []byte("more")})
+	if got := frame(); strings.Contains(got, "\x1b]0;") || strings.Contains(got, " q") {
+		t.Errorf("frame %q repeats a title or cursor shape that did not change", got)
+	}
+
+	// Act: click the other pane.
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;30;2M\x1b[<0;30;2m"), false, m.handleInput)
+
+	// Assert
+	if got := frame(); !strings.Contains(got, "\x1b]0;right title\a") || !strings.Contains(got, "\x1b[4 q") {
+		t.Errorf("frame %q lacks the title or the underline cursor of the newly focused pane", got)
+	}
+}
+
+func TestHostColorsAreAskedForAgain(t *testing.T) {
+	cases := []struct {
+		name string
+		act  func(m *mux, p *pane)
+	}{
+		{name: "when the window gets the focus back", act: func(m *mux, _ *pane) {
+			m.handleInput(windowBlurred, nil)
+			m.handleInput(windowFocused, nil)
+		}},
+		{name: "when a program asks for the background", act: func(m *mux, p *pane) {
+			m.handleOutput(paneEvent{pane: p, output: []byte("\x1b]11;?\a")})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			m, left, _, _ := twoPanes(t, 20, 4)
+			var out bytes.Buffer
+			if err := m.draw(&out); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out.String(), colorQuery) {
+				t.Fatal("a plain frame asks for the colors")
+			}
+			out.Reset()
+
+			// Act
+			tc.act(m, left)
+			if err := m.draw(&out); err != nil {
+				t.Fatal(err)
+			}
+
+			// Assert
+			if got := strings.Count(out.String(), colorQuery); got != 1 {
+				t.Errorf("frame asks for the colors %d times, want 1", got)
+			}
+		})
+	}
+}
+
+func TestLateColorRepliesAreReadBeforeVEnds(t *testing.T) {
+	// Arrange: v asked for both colors, and one reply is still on its way.
+	m := &mux{colorsDue: 2, background: color.White}
+	input := make(chan []byte, 2)
+	input <- []byte("\x1b]10;rgb:0000/0000/0000\a")
+	input <- []byte("\x1b]11;rgb:ffff/ffff/ffff\a")
+
+	// Act
+	m.lateColors(input, &inputDecoder{}, time.After(5*time.Second))
+
+	// Assert
+	if m.colorsDue != 0 || len(input) != 0 {
+		t.Errorf("%d replies are still due and %d unread, want none", m.colorsDue, len(input))
+	}
+}
+
+func TestFrameNeverShowsAClearedRow(t *testing.T) {
+	// Arrange
+	m, left, _, _ := twoPanes(t, 20, 4)
+	var out bytes.Buffer
+	if err := m.draw(&out); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+
+	// Act
+	m.handleOutput(paneEvent{pane: left, output: []byte("load ███░░ 42% ─┤")})
+	if err := m.draw(&out); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert
+	frame := out.String()
+	if !strings.HasPrefix(frame, "\x1b[?2026h") || !strings.HasSuffix(frame, "\x1b[?2026l") {
+		t.Errorf("frame %q is not one synchronized update", frame)
+	}
+	if strings.Contains(frame, "\x1b[2K") {
+		t.Errorf("frame %q clears a row before it draws it", frame)
+	}
+}
+
+func TestNewPaneAndVItselfFollowTheShellsDirectory(t *testing.T) {
+	// Arrange: a shell that does not report its directory, like zsh in v.
+	start, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(start)
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMux(81, 6)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Act
+	m.panes[0].send([]byte("cd '" + target + "'\n"))
+	deadline := time.Now().Add(5 * time.Second)
+	for m.panes[0].workingDirectory() != target && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	m.followDirectory()
+	m.handleInput(splitPane, nil)
+
+	// Assert
+	if got, _ := os.Getwd(); got != target {
+		t.Errorf("v runs in %q, want the focused shell's directory %q", got, target)
+	}
+	if got := m.panes[1].directory; got != target {
+		t.Errorf("new pane starts in %q, want %q", got, target)
+	}
+}
+
+func TestSplitWorksInADeletedDirectory(t *testing.T) {
+	// Arrange
+	m := newMux(81, 6)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+
+	// Act
+	p, err := m.openShell(filepath.Join(parent, "gone", "deeper"), 20)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("no pane opened: %v", err)
+	}
+	defer p.close()
+	if p.directory != parent {
+		t.Errorf("shell starts in %q, want the closest directory that exists, %q", p.directory, parent)
+	}
+}
+
+func TestEveryColorQuestionIsAnsweredBeforeVEnds(t *testing.T) {
+	// Arrange: the window got the focus twice before the host answered.
+	m, _, _, _ := twoPanes(t, 20, 4)
+	m.background = color.White
+	for range 2 {
+		m.handleInput(windowBlurred, nil)
+		m.handleInput(windowFocused, nil)
+		if err := m.draw(io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := make(chan []byte, 1)
+	input <- []byte(strings.Repeat("\x1b]10;rgb:0000/0000/0000\a\x1b]11;rgb:ffff/ffff/ffff\a", 2))
+
+	// Act & Assert: four replies belong to v.
+	if m.colorsDue != 4 {
+		t.Errorf("%d replies are due, want 4", m.colorsDue)
+	}
+	m.lateColors(input, &inputDecoder{}, time.After(5*time.Second))
+	if m.colorsDue != 0 {
+		t.Errorf("%d replies are left for the shell, want none", m.colorsDue)
+	}
+}
+
+func TestEscapeLeavesTheHistoryWithoutReachingTheProgram(t *testing.T) {
+	// Arrange: Claude Code writes into the normal screen, and the person has scrolled up.
+	m, left, _, _ := twoPanes(t, 20, 3)
+	m.handleOutput(paneEvent{pane: left, output: []byte("1\r\n2\r\n3\r\n4\r\n5\r\n6")})
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<64;5;2M"), false, m.handleInput)
+
+	// Act: Esc twice. A lone Escape byte counts as Esc after a timeout.
+	for range 2 {
+		keys.feed([]byte("\x1b"), false, m.handleInput)
+		keys.feed(nil, true, m.handleInput)
+	}
+
+	// Assert: the first Esc only went back, the second one is for the program.
+	if got := screenOf(t, m)[2]; !strings.HasPrefix(got, "6") {
+		t.Errorf("last row is %q, want the latest output", got)
+	}
+	if got, want := received(left), "\x1b"; got != want {
+		t.Errorf("program received %q, want one Esc %q", got, want)
+	}
+}
+
+func TestControlsAreReadableOnLightAndDarkBackgrounds(t *testing.T) {
+	// Arrange
+	m, _, _, _ := twoPanes(t, 40, 3)
+	outer := cvt.NewEmulator(81, 4)
+	defer outer.Close()
+	bottomRow := func() string {
+		t.Helper()
+		m.previous = nil
+		if err := m.draw(outer); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(outer.String(), "\n")[3]
+	}
+
+	// Act: show the keys, then a message.
+	m.awaiting = true
+	keys := bottomRow()
+	arrow := outer.CellAt(1, 3).Style
+	m.awaiting, m.message = false, "No room to split"
+	message := bottomRow()
+
+	// Assert: no fixed color, which would vanish on one of the two.
+	if !strings.HasPrefix(keys, " ←/→ focus") || arrow.Fg != nil || arrow.Attrs&uv.AttrBold == 0 {
+		t.Errorf("key in %q has the color %v, want the terminal's own text color in bold", keys, arrow.Fg)
+	}
+	if fg := outer.CellAt(1, 3).Style.Fg; !strings.HasPrefix(message, " No room") || fg != nil {
+		t.Errorf("message %q has the color %v, want the terminal's own text color", message, fg)
 	}
 }

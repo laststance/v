@@ -277,3 +277,63 @@ func TestColorReplyThatStallsHalfwayNeverActsAsCtrlG(t *testing.T) {
 		t.Errorf("actions %v, want %v without closing a pane", kinds, want)
 	}
 }
+
+func TestKeyThatCtrlGDoesNotKnowIsDroppedWhole(t *testing.T) {
+	cases := []struct{ name, key string }{
+		{"Page Down", "\x1b[6~"},
+		{"F5", "\x1b[15~"},
+		{"F1", "\x1bOP"},
+		{"Option+Left as CSI", "\x1b[1;3D"},
+		{"Option+Left as Escape b", "\x1bb"},
+		{"Option+Up with a Meta prefix", "\x1b\x1b[A"},
+		{"Option+Return", "\x1b\r"},
+		{"text from an input method", "日本"},
+		{"plain letter", "q"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for cut := range len(tc.key) {
+				// Arrange
+				var d inputDecoder
+				var actions []inputKind
+				typed := ""
+				emit := func(kind inputKind, data []byte) {
+					actions = append(actions, kind)
+					if kind == shellInput {
+						typed += string(data)
+					}
+				}
+				first, second := tc.key[:cut], tc.key[cut:]
+				if tc.name == "text from an input method" && cut == 3 {
+					continue // Two whole characters in two reads are two keys.
+				}
+
+				// Act: the key may arrive in two reads. A normal key follows.
+				d.feed([]byte("\a"+first), false, emit)
+				d.feed([]byte(second), false, emit)
+				d.feed([]byte("z"), false, emit)
+
+				// Assert
+				if want := []inputKind{commandPrefix, cancelCommand, shellInput}; !slices.Equal(actions, want) || typed != "z" {
+					t.Errorf("cut after %d bytes: actions %v typed %q, want %v and only %q", cut, actions, typed, want, "z")
+				}
+			}
+		})
+	}
+}
+
+func TestEscapeAfterCtrlGCancelsAfterTheTimeout(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var actions []inputKind
+	emit := func(kind inputKind, _ []byte) { actions = append(actions, kind) }
+
+	// Act
+	d.feed([]byte("\a\x1b"), false, emit)
+	d.feed(nil, true, emit)
+
+	// Assert
+	if want := []inputKind{commandPrefix, cancelCommand}; !slices.Equal(actions, want) {
+		t.Errorf("actions %v, want %v", actions, want)
+	}
+}

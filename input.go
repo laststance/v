@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -29,6 +30,8 @@ const (
 	closePane
 	narrowPane
 	widenPane
+	scrollUp
+	scrollDown
 	beginPaste
 	pasteInput
 	endPaste
@@ -57,9 +60,19 @@ func (e mouseEvent) isPress() bool {
 	return !e.release && !e.isMotion() && !e.isWheel() && (e.button&mouseButtonMask != 3 || e.button&mouseExtraBit != 0)
 }
 
+// isPrimary reports a press, drag, or release of the left button.
+func (e mouseEvent) isPrimary() bool {
+	button := e.button & mouseButtonMask
+	// An X10 release does not say which button came up.
+	return e.button&(mouseWheelBit|mouseExtraBit) == 0 && (button == 0 || e.release && button == 3)
+}
+
 // isPrimaryPress reports a left-button press that selects the clicked pane.
-func (e mouseEvent) isPrimaryPress() bool {
-	return !e.release && e.button&(mouseMotionBit|mouseWheelBit|mouseExtraBit) == 0 && e.button&mouseButtonMask == 0
+func (e mouseEvent) isPrimaryPress() bool { return e.isPrimary() && !e.release && !e.isMotion() }
+
+// isHover reports pointer movement while no button is down.
+func (e mouseEvent) isHover() bool {
+	return !e.release && e.isMotion() && e.button&(mouseWheelBit|mouseExtraBit) == 0 && e.button&mouseButtonMask == 3
 }
 
 type mouseParseStatus uint8
@@ -153,6 +166,72 @@ func colorReplyLength(b []byte) (n int, more bool) {
 	return 0, true
 }
 
+// keyLength measures the one key at the start of b, so that Ctrl+G plus a key takes or drops that key
+// whole. It returns 0 when b may end in the middle of a key. feed calls it after Ctrl+G.
+func keyLength(b []byte) int {
+	if b[0] >= utf8.RuneSelf {
+		// An input method sends all its text at once, so take the whole run.
+		n := 0
+		for n < len(b) && b[n] >= utf8.RuneSelf {
+			if !utf8.FullRune(b[n:]) {
+				return 0
+			}
+			_, size := utf8.DecodeRune(b[n:])
+			n += size
+		}
+		return n
+	}
+	if b[0] != 0x1b {
+		return 1
+	}
+	switch {
+	case len(b) == 1:
+		return 0
+	case b[1] == '[':
+		// Parameters such as "1;3" come before the final byte.
+		for i := 2; i < len(b); i++ {
+			if b[i] < 0x20 || b[i] > 0x3f {
+				return i + 1
+			}
+		}
+		return 0
+	case b[1] == 'O':
+		if len(b) < 3 {
+			return 0
+		}
+		return 3
+	}
+	// Option (Meta) sends Escape in front of the key.
+	if n := keyLength(b[1:]); n > 0 {
+		return 1 + n
+	}
+	return 0
+}
+
+// commandFor returns what a key does after Ctrl+G. feed calls it with exactly one key.
+func commandFor(key []byte) inputKind {
+	switch string(key) {
+	// Both normal and application-cursor mode encode arrows on macOS.
+	case "\x1b[D", "\x1bOD", "\x02": // Left, Ctrl+B
+		return focusLeft
+	case "\x1b[C", "\x1bOC", "\x06": // Right, Ctrl+F
+		return focusRight
+	case "\x1b[A", "\x1bOA":
+		return scrollUp
+	case "\x1b[B", "\x1bOB":
+		return scrollDown
+	case "s":
+		return splitPane
+	case "x":
+		return closePane
+	case "-":
+		return narrowPane
+	case "+":
+		return widenPane
+	}
+	return cancelCommand
+}
+
 // inputDecoder recognizes v's controls while preserving the shell's other input bytes.
 // A partial arrow or paste delimiter may span multiple reads from Terminal.app.
 type inputDecoder struct {
@@ -225,40 +304,16 @@ func (d *inputDecoder) feed(data []byte, expired bool, emit func(inputKind, []by
 		n := 1
 		switch {
 		case d.command && !d.pasting:
-			// Both normal and application-cursor mode encode arrows on macOS.
-			if b[0] == 0x1b && len(b) > 1 && (b[1] == '[' || b[1] == 'O') {
-				if len(b) < 3 && !expired {
-					return
-				}
-				n = min(3, len(b))
-				switch b[n-1] {
-				case 'D':
-					emit(focusLeft, nil)
-				case 'C':
-					emit(focusRight, nil)
-				default:
-					emit(cancelCommand, nil)
-				}
-			} else {
-				switch b[0] {
-				case '\x02': // Ctrl+B
-					emit(focusLeft, nil)
-				case '\x06': // Ctrl+F
-					emit(focusRight, nil)
-				case 's':
-					emit(splitPane, nil)
-				case 'x':
-					emit(closePane, nil)
-				case '-':
-					emit(narrowPane, nil)
-				case '+':
-					emit(widenPane, nil)
-				case prefixKey:
-					emit(cancelCommand, nil)
-					emit(shellInput, b[:1])
-				default:
-					emit(cancelCommand, nil)
-				}
+			n = keyLength(b)
+			if n == 0 && !expired {
+				return
+			}
+			if n == 0 {
+				n = len(b)
+			}
+			emit(commandFor(b[:n]), nil)
+			if b[0] == prefixKey {
+				emit(shellInput, b[:1])
 			}
 			d.command = false
 		case !d.pasting && b[0] == prefixKey:

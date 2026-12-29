@@ -88,6 +88,7 @@ Usage:
 Controls: press Ctrl+G, release it, then press one key
   Left, Ctrl+B   Focus the pane on the left
   Right, Ctrl+F  Focus the pane on the right
+  Up, Down       Page through what scrolled off
   s              Split the focused pane to its right
   -, +           Narrow or widen the focused pane
   x              Close the focused pane and its running job
@@ -97,6 +98,7 @@ Controls: press Ctrl+G, release it, then press one key
 Mouse: while split
   Click  Focus a pane
   Drag   Select text and copy it; Command+V pastes
+  Wheel  Scroll back through a shell's output
 
 Options:
   -h, --help     Print help

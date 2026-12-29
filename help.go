@@ -33,6 +33,7 @@ var helpSections = []helpSection{
 	{title: "Controls:", note: "press Ctrl+G, release it, then press one key", rows: []helpRow{
 		{[]string{"Left", "Ctrl+B"}, "Focus the pane on the left"},
 		{[]string{"Right", "Ctrl+F"}, "Focus the pane on the right"},
+		{[]string{"Up", "Down"}, "Page through what scrolled off"},
 		{[]string{"s"}, "Split the focused pane to its right"},
 		{[]string{"-", "+"}, "Narrow or widen the focused pane"},
 		{[]string{"x"}, "Close the focused pane and its running job"},
@@ -42,6 +43,7 @@ var helpSections = []helpSection{
 	{title: "Mouse:", note: "while split", rows: []helpRow{
 		{[]string{"Click"}, "Focus a pane"},
 		{[]string{"Drag"}, "Select text and copy it; Command+V pastes"},
+		{[]string{"Wheel"}, "Scroll back through a shell's output"},
 	}},
 	{title: "Options:", rows: []helpRow{
 		{[]string{"-h", "--help"}, "Print help"},
