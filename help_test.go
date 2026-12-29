@@ -88,15 +88,15 @@ Usage:
 Controls: press Ctrl+G, release it, then press one key
   Left, Ctrl+B   Focus the pane on the left
   Right, Ctrl+F  Focus the pane on the right
-  s              Open a new shell to the right of the focused pane
+  s              Split the focused pane to its right
   -, +           Narrow or widen the focused pane
-  x              Close the focused pane and hang up its running job
-  Ctrl+G         Send a literal Ctrl+G to the focused shell
+  x              Close the focused pane and its running job
+  Ctrl+G         Send a literal Ctrl+G to the shell
   Esc            Cancel without doing anything
 
 Mouse: while split
   Click  Focus a pane
-  Drag   Select text and copy it (Command+V pastes in Terminal.app)
+  Drag   Select text and copy it; Command+V pastes
 
 Options:
   -h, --help     Print help
@@ -112,6 +112,18 @@ Closing the last pane returns to your prompt.
 	// Assert
 	if got != want {
 		t.Fatalf("help screen:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestHelpDoesNotWrapInHalfOfA120ColumnSplit(t *testing.T) {
+	// Act
+	lines := strings.Split(ansi.Strip(helpText("v0.4.0")), "\n")
+
+	// Assert
+	for _, line := range lines {
+		if len(line) > 59 {
+			t.Errorf("%d columns: %q", len(line), line)
+		}
 	}
 }
 

@@ -23,6 +23,9 @@ type helpSection struct {
 	rows  []helpRow
 }
 
+// helpSections is the body of the --help screen.
+//
+// Keep every line within 59 columns, so it does not wrap in one half of a 120-column split.
 var helpSections = []helpSection{
 	{title: "Usage:", rows: []helpRow{
 		{[]string{"v"}, "Open two shells in the current directory"},
@@ -30,15 +33,15 @@ var helpSections = []helpSection{
 	{title: "Controls:", note: "press Ctrl+G, release it, then press one key", rows: []helpRow{
 		{[]string{"Left", "Ctrl+B"}, "Focus the pane on the left"},
 		{[]string{"Right", "Ctrl+F"}, "Focus the pane on the right"},
-		{[]string{"s"}, "Open a new shell to the right of the focused pane"},
+		{[]string{"s"}, "Split the focused pane to its right"},
 		{[]string{"-", "+"}, "Narrow or widen the focused pane"},
-		{[]string{"x"}, "Close the focused pane and hang up its running job"},
-		{[]string{"Ctrl+G"}, "Send a literal Ctrl+G to the focused shell"},
+		{[]string{"x"}, "Close the focused pane and its running job"},
+		{[]string{"Ctrl+G"}, "Send a literal Ctrl+G to the shell"},
 		{[]string{"Esc"}, "Cancel without doing anything"},
 	}},
 	{title: "Mouse:", note: "while split", rows: []helpRow{
 		{[]string{"Click"}, "Focus a pane"},
-		{[]string{"Drag"}, "Select text and copy it (Command+V pastes in Terminal.app)"},
+		{[]string{"Drag"}, "Select text and copy it; Command+V pastes"},
 	}},
 	{title: "Options:", rows: []helpRow{
 		{[]string{"-h", "--help"}, "Print help"},
