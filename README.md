@@ -42,6 +42,13 @@ In Terminal.app, use **⌘V** to paste into the focused shell. While split, clic
 
 Programs that read the mouse, such as btop, get the clicks, drags, and wheel over their pane. Clicking an unfocused pane only focuses it. In a full-screen program that does not read the mouse, such as `less`, the wheel sends arrow keys.
 
+Programs in a pane can also:
+
+- copy to the clipboard with OSC 52, for example Vim over SSH. They cannot read the clipboard.
+- ring the terminal bell.
+- hear when the Terminal.app window gains or loses focus.
+- read the window's text and background colors, to pick a light or dark theme.
+
 ## Build
 
 From this directory on macOS, run `go build -o v .`, then `./v`. Run `./v --help` for the controls.

@@ -3,9 +3,9 @@ module laststance.io/v
 go 1.26.0
 
 require (
+	charm.land/cvt v1.1.0
 	github.com/charmbracelet/ultraviolet v0.0.0-20261216112014-4a8c41abade1
 	github.com/charmbracelet/x/ansi v0.12.2
-	github.com/charmbracelet/x/vt v0.1.2
 	github.com/creack/pty v1.1.24
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0

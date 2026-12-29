@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Programs in a pane can copy to the clipboard with OSC 52, for example Vim over SSH. They cannot read the clipboard.
+- The bell in any pane reaches the terminal, so Terminal.app can ring or show a badge in the Dock.
+- Programs that ask for focus reports now hear when the terminal window gains or loses focus, not only when you switch panes.
+
+### Changed
+
+- Narrowing a pane wraps its text instead of cutting it off. The text comes back when the pane widens again.
+- Replaced the deprecated terminal emulator module `charmbracelet/x/vt` with `charm.land/cvt`.
+
+### Fixed
+
+- Programs that ask for the text or background color get the terminal's own colors. Vim and Neovim no longer pick dark colors on a light profile.
+- When Terminal.app drops the button release at the end of a drag, the next key, click, or switch to another app copies the text.
+- Text with non-ASCII characters copies correctly when no locale is set.
+
 ## [0.3.2] - 2026-12-23
 
 ### Fixed

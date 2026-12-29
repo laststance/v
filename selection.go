@@ -19,6 +19,7 @@ type selection struct {
 	anchor cellPoint
 	head   cellPoint
 	active bool
+	text   string // what the range held at the last motion, for finishLostDrag
 }
 
 // panePoint clamps outer-screen coordinates to the pane's own cell grid.
@@ -151,6 +152,8 @@ func (m *mux) updateSelection(x, y int) {
 	point := panePoint(m.selection.pane, x, y)
 	if point != m.selection.head {
 		m.selection.head = point
+		start, end := m.selection.ordered()
+		m.selection.text = selectionText(m.selection.pane, start, end)
 		m.dirty = true
 	}
 }
@@ -168,10 +171,39 @@ func (m *mux) finishSelection(x, y int) {
 		return
 	}
 	start, end := m.selection.ordered()
-	if text := selectionText(m.selection.pane, start, end); text != "" {
-		m.pendingOSC52 = text
-		if m.copyToClipboard != nil {
-			m.copyToClipboard(text)
-		}
+	m.copy(selectionText(m.selection.pane, start, end))
+}
+
+// finishLostDrag copies a drag that is still open when other input arrives. Terminal.app sometimes
+// drops the button release while the screen keeps updating. It copies the text from the last motion,
+// because the program may have drawn over the range since. handleInput and handleMouse call it.
+func (m *mux) finishLostDrag() {
+	if m.selection == nil || !m.selection.active {
+		return
+	}
+	m.selection.active = false
+	// A click whose release was lost never selected anything.
+	if m.selection.anchor == m.selection.head {
+		m.clearSelection()
+		return
+	}
+	m.copy(m.selection.text)
+	// Do not leave a highlight on text that is not what was copied.
+	start, end := m.selection.ordered()
+	if selectionText(m.selection.pane, start, end) != m.selection.text {
+		m.clearSelection()
+	}
+}
+
+// copy puts text on the system clipboard, and on the host terminal's with the next frame (OSC 52).
+// Drags and programs in a pane both end here.
+func (m *mux) copy(text string) {
+	if text == "" {
+		return
+	}
+	m.pendingOSC52 = text
+	m.dirty = true // the host gets its copy with the next frame, even on an idle screen
+	if m.copyToClipboard != nil {
+		m.copyToClipboard(text)
 	}
 }

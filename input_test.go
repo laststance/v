@@ -194,3 +194,86 @@ func TestPastingSGRMouseSequenceReachesShellAsLiteralText(t *testing.T) {
 		t.Fatalf("paste actions %v, text %q", kinds, pasted.String())
 	}
 }
+
+func TestHostReportsNeverReachTheShellAsTyping(t *testing.T) {
+	cases := []struct {
+		name  string
+		reads []string
+		want  []inputKind
+	}{
+		{name: "window focus", reads: []string{"\x1b[O\x1b[I"}, want: []inputKind{windowBlurred, windowFocused}},
+		{name: "window focus split across reads", reads: []string{"\x1b", "[", "O"}, want: []inputKind{windowBlurred}},
+		{name: "color reply ending in BEL, which is also Ctrl+G", reads: []string{"\x1b]11;rgb:ffff/ffff/ffff\a"}, want: []inputKind{hostColor}},
+		{name: "color reply ending in ST", reads: []string{"\x1b]10;rgb:0000/0000/0000\x1b\\"}, want: []inputKind{hostColor}},
+		{name: "color reply split across reads", reads: []string{"\x1b]", "11;rgb:ff", "ff/ffff/ffff\x1b", "\\"}, want: []inputKind{hostColor}},
+		{name: "reports between Ctrl+G and its key", reads: []string{"\a", "\x1b[O\x1b[I\x1b]11;rgb:0/0/0\a", "s"}, want: []inputKind{commandPrefix, windowBlurred, windowFocused, hostColor, splitPane}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			var d inputDecoder
+			var kinds []inputKind
+
+			// Act
+			for _, read := range tc.reads {
+				d.feed([]byte(read), false, func(kind inputKind, _ []byte) { kinds = append(kinds, kind) })
+			}
+
+			// Assert
+			if !slices.Equal(kinds, tc.want) {
+				t.Errorf("actions %v, want %v", kinds, tc.want)
+			}
+		})
+	}
+}
+
+func TestInputThatLooksLikeAHostReportReachesTheShell(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "Alt+]", input: "\x1b]", want: "\x1b]"},
+		{name: "Alt+] and then 1", input: "\x1b]1", want: "\x1b]1"},
+		{name: "Alt+] and then text", input: "\x1b]11;echo", want: "\x1b]11;echo"},
+		{name: "pasted reports", input: "\x1b[200~\x1b[I\x1b]11;rgb:0/0/0\a\x1b[201~", want: "\x1b[I\x1b]11;rgb:0/0/0\a"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			var d inputDecoder
+			var typed bytes.Buffer
+			emit := func(kind inputKind, data []byte) {
+				if kind == shellInput || kind == pasteInput {
+					typed.Write(data)
+				}
+			}
+
+			// Act: the second call is the Escape timeout.
+			d.feed([]byte(tc.input), false, emit)
+			d.feed(nil, true, emit)
+
+			// Assert
+			if typed.String() != tc.want {
+				t.Errorf("shell received %q, want %q", typed.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestColorReplyThatStallsHalfwayNeverActsAsCtrlG(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var kinds []inputKind
+	emit := func(kind inputKind, _ []byte) { kinds = append(kinds, kind) }
+
+	// Act: the Escape timeout fires before the reply's final BEL; then the user types x.
+	d.feed([]byte("\x1b]11;rgb:ffff/ffff/ffff"), false, emit)
+	d.feed(nil, true, emit)
+	d.feed([]byte("\ax"), false, emit)
+
+	// Assert
+	if want := []inputKind{hostColor, shellInput}; !slices.Equal(kinds, want) {
+		t.Errorf("actions %v, want %v without closing a pane", kinds, want)
+	}
+}

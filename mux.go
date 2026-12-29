@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"image/color"
 	"os"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -30,6 +34,10 @@ type mux struct {
 	selection       *selection
 	pendingOSC52    string
 	copyToClipboard func(string)
+	bell            bool        // a program rang the bell; the next frame passes it on
+	inBackground    bool        // the host terminal's window lost focus, so no pane has it
+	foreground      color.Color // the host's own colors, nil until it reports them
+	background      color.Color
 }
 
 // mouseGrab ties a held button to the pane it was pressed in, so that pane sees the whole drag
@@ -61,7 +69,7 @@ func (m *mux) start() error {
 	}
 	left := (m.columns - 1) / 2
 	for _, width := range []int{left, m.columns - 1 - left} {
-		p, err := openPane(m.shell, dir, width, m.splitHeight(), m.events)
+		p, err := m.openShell(dir, width)
 		if err != nil {
 			return err
 		}
@@ -69,6 +77,67 @@ func (m *mux) start() error {
 	}
 	m.layout()
 	return nil
+}
+
+// openShell starts a shell whose programs see the host's colors. start and split call it.
+func (m *mux) openShell(directory string, width int) (*pane, error) {
+	p, err := openPane(m.shell, directory, width, m.splitHeight(), m.events)
+	if err == nil {
+		m.shareColors(p)
+	}
+	return p, err
+}
+
+// shareColors makes a pane answer color queries (OSC 10 and 11) with the host's own colors.
+// Without a host reply the pane keeps answering white on black.
+func (m *mux) shareColors(p *pane) {
+	p.screen.SetDefaultForegroundColor(m.foreground)
+	p.screen.SetDefaultBackgroundColor(m.background)
+}
+
+// noteHostColor stores one color reply from the host, such as "\x1b]11;rgb:ffff/ffff/ffff\a".
+// A slow host can answer after the shells started, so it updates open panes too.
+func (m *mux) noteHostColor(reply []byte) {
+	number, value, _ := strings.Cut(strings.TrimRight(string(reply), "\a\x1b\\"), ";")
+	reported := ansi.XParseColor(value)
+	if reported == nil {
+		return
+	}
+	if strings.HasSuffix(number, "10") {
+		m.foreground = reported
+	} else {
+		m.background = reported
+	}
+	for _, p := range m.panes {
+		m.shareColors(p)
+	}
+}
+
+// awaitColors reads input until the host has reported both colors or timeout fires. run calls it
+// before the first shell starts, because fish and other programs ask for the colors right away.
+//
+// It returns the other input that arrived meanwhile, to replay once the shells run, and false when
+// the host closed the terminal.
+func (m *mux) awaitColors(input <-chan []byte, decoder *inputDecoder, timeout <-chan time.Time) (early []func(), open bool) {
+	for m.foreground == nil || m.background == nil {
+		select {
+		case keyBytes, open := <-input:
+			if !open {
+				return nil, false
+			}
+			decoder.feed(keyBytes, false, func(kind inputKind, data []byte) {
+				if kind == hostColor {
+					m.handleInput(kind, data)
+					return
+				}
+				data = bytes.Clone(data)
+				early = append(early, func() { m.handleInput(kind, data) })
+			})
+		case <-timeout:
+			return early, true
+		}
+	}
+	return early, true
 }
 
 // splitHeight reserves the controls row while keeping at least one shell row.
@@ -134,16 +203,14 @@ func (m *mux) split() {
 		return
 	}
 	right := (width - 1) / 2
-	added, err := openPane(m.shell, p.directory, right, m.splitHeight(), m.events)
+	added, err := m.openShell(p.directory, right)
 	if err != nil {
 		m.message = err.Error()
 		return
 	}
 	m.rememberWidths()
 	p.weight = width - 1 - right
-	if p.focusEvents {
-		p.send([]byte(ansi.Blur))
-	}
+	m.reportFocus(p, false)
 	m.active++
 	m.panes = slices.Insert(m.panes, m.active, added)
 	m.layout()
@@ -188,9 +255,7 @@ func (m *mux) remove(index int) {
 		m.panes[neighbor].weight += p.weight + 1
 		if m.active == index {
 			m.active = neighbor
-			if m.panes[neighbor].focusEvents {
-				m.panes[neighbor].send([]byte(ansi.Focus))
-			}
+			m.reportFocus(m.panes[neighbor], true)
 		} else if m.active > index {
 			m.active--
 		}
@@ -237,11 +302,36 @@ func (m *mux) focus(index int) {
 	prev := m.panes[m.active]
 	next := m.panes[index]
 	m.active = index
-	if prev.focusEvents {
-		prev.send([]byte(ansi.Blur))
+	m.reportFocus(prev, false)
+	m.reportFocus(next, true)
+}
+
+// reportFocus tells a program that opted into focus events that its pane gained or lost the focus.
+// It stays silent while the window is in the background: the program already heard that it lost it.
+func (m *mux) reportFocus(p *pane, focused bool) {
+	if !p.focusEvents || m.inBackground {
+		return
 	}
-	if next.focusEvents {
-		next.send([]byte(ansi.Focus))
+	report := ansi.Blur
+	if focused {
+		report = ansi.Focus
+	}
+	p.send([]byte(report))
+}
+
+// windowFocus passes the host window's focus on to the focused pane. handleInput calls it for every
+// focus report from the host terminal.
+func (m *mux) windowFocus(focused bool) {
+	// A host can repeat the current state, for example right after v asks for reports.
+	if focused != m.inBackground {
+		return
+	}
+	m.inBackground = false
+	m.reportFocus(m.panes[m.active], focused)
+	m.inBackground = !focused
+	if !focused {
+		// Copy now, because the paste may come in another app.
+		m.finishLostDrag()
 	}
 }
 
@@ -249,6 +339,9 @@ func (m *mux) focus(index int) {
 // turns drags in ordinary shells into terminal selections.
 func (m *mux) handleMouse(ev mouseEvent) {
 	idx := m.paneAt(ev.x, ev.y)
+	if ev.isPress() {
+		m.finishLostDrag()
+	}
 	switch {
 	case ev.isPrimaryPress():
 		m.clearSelection()
@@ -332,15 +425,32 @@ func (m *mux) handleOutput(event paneEvent) {
 	} else {
 		event.pane.write(event.output)
 	}
+	if event.pane.bell {
+		event.pane.bell, m.bell = false, true
+	}
+	m.copy(event.pane.clipboard)
+	event.pane.clipboard = ""
 	m.dirty = true
 }
 
 // handleInput routes raw keys and complete commands. A paste stays with its original pane.
 func (m *mux) handleInput(kind inputKind, data []byte) {
+	// The colors usually arrive before the first shell starts.
+	if kind == hostColor {
+		m.noteHostColor(data)
+		return
+	}
 	if len(m.panes) == 0 {
 		return
 	}
+	if kind == windowFocused || kind == windowBlurred {
+		m.windowFocus(kind == windowFocused)
+		return
+	}
 	p := m.panes[m.active]
+	if kind != mouseInput {
+		m.finishLostDrag()
+	}
 	if kind == shellInput {
 		m.clearSelection()
 		// Typing dismisses an error covering the single shell's bottom row.

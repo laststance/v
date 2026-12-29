@@ -91,6 +91,21 @@ func (m *mux) controls() [][]span {
 	return groups
 }
 
+// hostSignals takes what the host terminal should do besides drawing: copy text (OSC 52) and ring.
+// draw sends it with each frame, and run sends what is left when the last pane closes.
+func (m *mux) hostSignals() string {
+	signals := ""
+	if m.pendingOSC52 != "" {
+		signals = osc52Copy(m.pendingOSC52)
+		m.pendingOSC52 = ""
+	}
+	if m.bell {
+		signals += "\a"
+		m.bell = false
+	}
+	return signals
+}
+
 // draw updates changed rows and positions the hardware cursor inside the focused shell.
 func (m *mux) draw(out io.Writer) error {
 	style := quietPalette
@@ -174,16 +189,12 @@ func (m *mux) draw(out io.Writer) error {
 			mouse = mouseExit
 		}
 	}
-	clipboard := ""
-	if m.pendingOSC52 != "" {
-		clipboard = osc52Copy(m.pendingOSC52)
-		m.pendingOSC52 = ""
-	}
-	if changes.Len() == 0 && cursor == m.cursor && mouse == "" && clipboard == "" {
+	signals := m.hostSignals()
+	if changes.Len() == 0 && cursor == m.cursor && mouse == "" && signals == "" {
 		return nil
 	}
 	m.cursor = cursor
-	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor+clipboard); err != nil {
+	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor+signals); err != nil {
 		return err
 	}
 	m.mouseTracking = wantMouse

@@ -1,6 +1,11 @@
 package main
 
-import "bytes"
+import (
+	"bytes"
+	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+)
 
 const (
 	prefixKey       = '\a' // Ctrl+G
@@ -28,6 +33,9 @@ const (
 	pasteInput
 	endPaste
 	mouseInput
+	windowFocused
+	windowBlurred
+	hostColor
 )
 
 // mouseEvent describes one terminal mouse report in 0-based outer-screen coordinates.
@@ -118,6 +126,33 @@ func parseMouse(b []byte) (mouseEvent, int, mouseParseStatus) {
 	}
 }
 
+// colorReplyLength measures a host color reply (OSC 10 or 11) at the start of b, such as
+// "\x1b]11;rgb:ffff/ffff/ffff\a". It returns 0 when b holds none, and more when b is the start of one.
+func colorReplyLength(b []byte) (n int, more bool) {
+	const intro = "\x1b]1"
+	for i, c := range b {
+		switch {
+		case i < len(intro):
+			if c != intro[i] {
+				return 0, false
+			}
+		case i == len(intro):
+			if c != '0' && c != '1' {
+				return 0, false
+			}
+		case i == len(intro)+1:
+			if c != ';' {
+				return 0, false
+			}
+		case c == '\a', c == '\\' && b[i-1] == 0x1b:
+			return i + 1, false
+		case b[i-1] == 0x1b, c != 0x1b && strings.IndexByte("rgba:/#0123456789ABCDEFcdef", c) < 0:
+			return 0, false
+		}
+	}
+	return 0, true
+}
+
 // inputDecoder recognizes v's controls while preserving the shell's other input bytes.
 // A partial arrow or paste delimiter may span multiple reads from Terminal.app.
 type inputDecoder struct {
@@ -162,6 +197,27 @@ func (d *inputDecoder) feed(data []byte, expired bool, emit func(inputKind, []by
 				}
 				emit(mouseInput, b[:width])
 				d.pending = b[width:]
+				continue
+			}
+			// These come from the host terminal, not the keyboard, so a pending Ctrl+G stays pending.
+			if bytes.HasPrefix(b, []byte(ansi.Focus)) || bytes.HasPrefix(b, []byte(ansi.Blur)) {
+				kind := windowFocused
+				if bytes.HasPrefix(b, []byte(ansi.Blur)) {
+					kind = windowBlurred
+				}
+				emit(kind, nil)
+				d.pending = b[len(ansi.Focus):]
+				continue
+			}
+			length, more := colorReplyLength(b)
+			// A reply can stall halfway, for example over SSH. It ends in BEL, the same byte as Ctrl+G,
+			// so once it is clearly a reply, wait for that end past the Escape timeout too.
+			if more && (!expired || len(b) >= len("\x1b]11;")) {
+				return
+			}
+			if length > 0 {
+				emit(hostColor, b[:length])
+				d.pending = b[length:]
 				continue
 			}
 		}
