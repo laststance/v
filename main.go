@@ -116,9 +116,14 @@ func run() error {
 	}
 
 	var escapeTimeout, frame <-chan time.Time
-	if len(decoder.pending) > 0 {
-		escapeTimeout = time.After(50 * time.Millisecond)
+	// A lone Escape gets 50 ms to turn out to be the start of a longer sequence.
+	armEscape := func() {
+		escapeTimeout = nil
+		if len(decoder.pending) > 0 && !decoder.pasting {
+			escapeTimeout = time.After(50 * time.Millisecond)
+		}
 	}
+	armEscape()
 	for len(m.panes) > 0 {
 		// Coalesce output bursts and leave an idle screen untouched for native selection.
 		if m.dirty && frame == nil {
@@ -130,10 +135,7 @@ func run() error {
 				return nil
 			}
 			decoder.feed(keyBytes, false, m.handleInput)
-			escapeTimeout = nil
-			if len(decoder.pending) > 0 && !decoder.pasting {
-				escapeTimeout = time.After(50 * time.Millisecond)
-			}
+			armEscape()
 		case <-escapeTimeout:
 			escapeTimeout = nil
 			decoder.feed(nil, true, m.handleInput)
@@ -160,5 +162,6 @@ func run() error {
 			m.dirty = false
 		}
 	}
-	return nil
+	_, err = io.WriteString(os.Stdout, m.hostSignals())
+	return err
 }

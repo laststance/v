@@ -260,3 +260,20 @@ func TestInputThatLooksLikeAHostReportReachesTheShell(t *testing.T) {
 		})
 	}
 }
+
+func TestColorReplyThatStallsHalfwayNeverActsAsCtrlG(t *testing.T) {
+	// Arrange
+	var d inputDecoder
+	var kinds []inputKind
+	emit := func(kind inputKind, _ []byte) { kinds = append(kinds, kind) }
+
+	// Act: the Escape timeout fires before the reply's final BEL; then the user types x.
+	d.feed([]byte("\x1b]11;rgb:ffff/ffff/ffff"), false, emit)
+	d.feed(nil, true, emit)
+	d.feed([]byte("\ax"), false, emit)
+
+	// Assert
+	if want := []inputKind{hostColor, shellInput}; !slices.Equal(kinds, want) {
+		t.Errorf("actions %v, want %v without closing a pane", kinds, want)
+	}
+}

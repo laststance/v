@@ -197,6 +197,7 @@ func (m *mux) copy(text string) {
 		return
 	}
 	m.pendingOSC52 = text
+	m.dirty = true // the host gets its copy with the next frame, even on an idle screen
 	if m.copyToClipboard != nil {
 		m.copyToClipboard(text)
 	}

@@ -44,6 +44,7 @@ type pane struct {
 	repeats     int    // how many copies write still has to print
 	stopped     chan struct{}
 	exited      chan struct{}
+	outputDone  chan struct{}
 	repliesDone chan struct{}
 	wakeWriter  chan struct{}
 	writeMu     sync.Mutex
@@ -91,7 +92,8 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 	p := &pane{
 		screen: cvt.NewEmulator(width, height), master: os.NewFile(uintptr(fd), "v-pty"),
 		cmd: cmd, directory: directory, weight: width, stopped: make(chan struct{}),
-		exited: make(chan struct{}), repliesDone: make(chan struct{}), wakeWriter: make(chan struct{}, 1),
+		exited: make(chan struct{}), outputDone: make(chan struct{}), repliesDone: make(chan struct{}),
+		wakeWriter: make(chan struct{}, 1),
 	}
 	p.watchScreen()
 	go p.readOutput(events)
@@ -100,6 +102,12 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 	go func() {
 		cmd.Wait()
 		close(p.exited)
+		// A copy or bell written just before the exit goes first. A background job can keep the PTY
+		// open for longer, so do not wait for the end of its output.
+		select {
+		case <-p.outputDone:
+		case <-time.After(100 * time.Millisecond):
+		}
 		select {
 		case events <- paneEvent{pane: p, exited: true}:
 		case <-p.stopped:
@@ -143,6 +151,9 @@ func (p *pane) hideUnsupported() {
 	// 24-bit color: Neovim turns it on after either reply, but only the host knows if it works.
 	p.screen.RegisterDcsHandler(ansi.Command(0, '+', 'q'), ignoreDCS)
 	p.screen.RegisterDcsHandler(ansi.Command(0, '$', 'q'), ignoreDCS)
+	// The 256-color palette: cvt would answer with its own colors instead of the host's.
+	p.screen.RegisterOscHandler(4, func([]byte) bool { return true })
+	p.screen.RegisterOscHandler(104, func([]byte) bool { return true })
 	p.screen.RegisterCsiHandler('c', p.reportAttributes)
 	p.screen.RegisterCsiHandler(ansi.Command('?', '$', 'p'), p.reportUnsupportedMode)
 	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'h'), dropUnsupportedModes)
@@ -332,6 +343,7 @@ func (p *pane) sendWheel(ev mouseEvent) {
 
 // readOutput sends independent PTY reads to the compositor in arrival order.
 func (p *pane) readOutput(events chan<- paneEvent) {
+	defer close(p.outputDone)
 	for {
 		buf := make([]byte, 16*1024)
 		n, err := p.master.Read(buf)

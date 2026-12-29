@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"image/color"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -1055,10 +1058,12 @@ func TestWheelScrollsFullScreenAppsThatDoNotReadTheMouse(t *testing.T) {
 
 // newProgramPane returns a pane without a shell, so a test can play the program: write output with
 // pane.write or mux.handleOutput, and read what the program would receive from pane.queued.
-func newProgramPane(width, height, offset int) *pane {
+func newProgramPane(t *testing.T, width, height, offset int) *pane {
+	t.Helper()
 	p := &pane{screen: cvt.NewEmulator(width, height), visible: true, offset: offset, repliesDone: make(chan struct{})}
 	p.watchScreen()
 	go p.readReplies()
+	t.Cleanup(func() { p.screen.Close() })
 	return p
 }
 
@@ -1082,6 +1087,7 @@ func TestProgramsAreOnlyPromisedWhatVCanDeliver(t *testing.T) {
 		{name: "sixel limits query stays unanswered", query: "\x1b[?2;1;0S", want: ""},
 		{name: "24-bit color capability query stays unanswered", query: "\x1bP+q524742\x1b\\", want: ""},
 		{name: "24-bit color style query stays unanswered", query: "\x1b[48;2;1;2;3m\x1bP$qm\x1b\\", want: ""},
+		{name: "palette query stays unanswered", query: "\x1b]4;1;?\a", want: ""},
 		{name: "synchronized output is not recognized", query: "\x1b[?2026$p", want: "\x1b[?2026;0$y"},
 		{name: "pixel mouse is not recognized", query: "\x1b[?1016$p", want: "\x1b[?1016;0$y"},
 		{name: "bracketed paste is available", query: "\x1b[?2004$p", want: "\x1b[?2004;2$y"},
@@ -1089,7 +1095,7 @@ func TestProgramsAreOnlyPromisedWhatVCanDeliver(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange
-			p := newProgramPane(40, 5, 0)
+			p := newProgramPane(t, 40, 5, 0)
 
 			// Act
 			p.write([]byte(tc.query))
@@ -1104,7 +1110,7 @@ func TestProgramsAreOnlyPromisedWhatVCanDeliver(t *testing.T) {
 
 func TestProgramAskingForPixelMouseStillGetsCellPositions(t *testing.T) {
 	// Arrange
-	app := newProgramPane(40, 5, 0)
+	app := newProgramPane(t, 40, 5, 0)
 	m := &mux{columns: 40, rows: 5, active: 0, panes: []*pane{app}}
 	app.write([]byte("\x1b[?1000h\x1b[?1006h\x1b[?1016h"))
 	var keys inputDecoder
@@ -1157,7 +1163,7 @@ func TestProgramsCanWriteTheClipboardButNotReadIt(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange: the program runs in the pane that does not have the focus.
-			left, app := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+			left, app := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 			clipboard := "user text"
 			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, app}, copyToClipboard: func(text string) { clipboard = text }}
 
@@ -1177,7 +1183,7 @@ func TestProgramsCanWriteTheClipboardButNotReadIt(t *testing.T) {
 
 func TestProgramCopyAlsoReachesHostsThatSupportOSC52(t *testing.T) {
 	// Arrange
-	app := newProgramPane(20, 3, 0)
+	app := newProgramPane(t, 20, 3, 0)
 	m := &mux{columns: 20, rows: 3, active: 0, panes: []*pane{app}}
 	var frame bytes.Buffer
 
@@ -1195,7 +1201,7 @@ func TestProgramCopyAlsoReachesHostsThatSupportOSC52(t *testing.T) {
 
 func TestBellInAnyPaneRingsTheHostTerminalOnce(t *testing.T) {
 	// Arrange
-	left, app := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left, app := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, app}}
 	draw := func() string {
 		t.Helper()
@@ -1230,7 +1236,7 @@ func TestBellInAnyPaneRingsTheHostTerminalOnce(t *testing.T) {
 
 func TestFocusedProgramHearsWhenTheWindowLosesAndGainsFocus(t *testing.T) {
 	// Arrange: both programs ask for focus reports; the left one has the focus.
-	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left, right := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 	left.write([]byte("\x1b[?1004h"))
 	right.write([]byte("\x1b[?1004h"))
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}}
@@ -1256,7 +1262,7 @@ func TestFocusedProgramHearsWhenTheWindowLosesAndGainsFocus(t *testing.T) {
 
 func TestPaneSwitchInABackgroundWindowReportsFocusOnlyOnceTheWindowIsBack(t *testing.T) {
 	// Arrange
-	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left, right := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 	left.write([]byte("\x1b[?1004h"))
 	right.write([]byte("\x1b[?1004h"))
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}}
@@ -1319,7 +1325,7 @@ func TestKeysTypedWhileVStartsReachTheFirstShell(t *testing.T) {
 
 	// Act
 	early, open := m.awaitColors(input, &inputDecoder{}, time.After(5*time.Second))
-	shell := newProgramPane(20, 3, 0)
+	shell := newProgramPane(t, 20, 3, 0)
 	m.panes = []*pane{shell}
 	for _, replay := range early {
 		replay()
@@ -1336,7 +1342,7 @@ func TestKeysTypedWhileVStartsReachTheFirstShell(t *testing.T) {
 
 func TestLateColorReplyReachesProgramsAlreadyRunning(t *testing.T) {
 	// Arrange: the host did not answer in time, so the pane answers with black.
-	app := newProgramPane(20, 3, 0)
+	app := newProgramPane(t, 20, 3, 0)
 	m := &mux{columns: 20, rows: 3, active: 0, panes: []*pane{app}}
 	timeout := make(chan time.Time, 1)
 	timeout <- time.Time{}
@@ -1373,7 +1379,7 @@ func TestDragWithoutAButtonReleaseIsCopiedByTheNextInput(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange: drag over "copy"; the release never comes and the program redraws the row.
-			left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+			left, right := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 			var copies []string
 			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copies = append(copies, text) }}
 			m.handleOutput(paneEvent{pane: left, output: []byte("copy-target")})
@@ -1381,10 +1387,18 @@ func TestDragWithoutAButtonReleaseIsCopiedByTheNextInput(t *testing.T) {
 			keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;4;1M"), false, m.handleInput)
 			m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[1;1Hdone-target")})
 
+			if err := m.draw(io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			m.dirty = false
+
 			// Act
 			keys.feed([]byte(tc.next), false, m.handleInput)
 
 			// Assert
+			if !m.dirty {
+				t.Error("no frame is due, so a host that needs OSC 52 never gets the copy")
+			}
 			if !slices.Equal(copies, []string{"copy"}) {
 				t.Errorf("copied %q, want one copy of the dragged text %q", copies, "copy")
 			}
@@ -1400,7 +1414,7 @@ func TestDragWithoutAButtonReleaseIsCopiedByTheNextInput(t *testing.T) {
 
 func TestClickWithoutAButtonReleaseCopiesNothing(t *testing.T) {
 	// Arrange
-	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left, right := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
 	m.handleOutput(paneEvent{pane: left, output: []byte("copy-target")})
@@ -1412,5 +1426,43 @@ func TestClickWithoutAButtonReleaseCopiesNothing(t *testing.T) {
 	// Assert
 	if copied != "" {
 		t.Errorf("click copied %q, want the clipboard unchanged", copied)
+	}
+}
+
+func TestCopyAndBellSentRightBeforeTheLastShellExitsAreKept(t *testing.T) {
+	// Arrange: a shell that prints, then copies "hello", rings the bell, and exits at once.
+	shell := filepath.Join(t.TempDir(), "shell")
+	script := "#!/bin/sh\nprintf output\nsleep 0.1\nprintf '\\033]52;c;aGVsbG8=\\a\\a'\n"
+	if err := os.WriteFile(shell, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := newMux(81, 5)
+	m.shell = shell
+	copied := 0
+	m.copyToClipboard = func(string) { copied++ }
+	// Nothing reads the first output until the shells are gone, so the copy is still on its way then.
+	m.events = make(chan paneEvent)
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range m.panes {
+		select {
+		case <-p.exited:
+		case <-time.After(300 * time.Millisecond): // macOS holds the exit until v reads the output
+		}
+	}
+
+	// Act
+	for len(m.panes) > 0 {
+		m.handleOutput(<-m.events)
+	}
+
+	// Assert
+	if copied != 2 {
+		t.Errorf("%d of 2 shells copied their text", copied)
+	}
+	if got, want := m.hostSignals(), "\x1b]52;c;aGVsbG8=\a\a"; got != want {
+		t.Errorf("host receives %q after the last shell exits, want %q", got, want)
 	}
 }

@@ -210,7 +210,9 @@ func (d *inputDecoder) feed(data []byte, expired bool, emit func(inputKind, []by
 				continue
 			}
 			length, more := colorReplyLength(b)
-			if more && !expired {
+			// A reply can stall halfway, for example over SSH. It ends in BEL, the same byte as Ctrl+G,
+			// so once it is clearly a reply, wait for that end past the Escape timeout too.
+			if more && (!expired || len(b) >= len("\x1b]11;")) {
 				return
 			}
 			if length > 0 {
