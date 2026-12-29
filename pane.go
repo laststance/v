@@ -8,20 +8,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"charm.land/cvt"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/vt"
+	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 )
 
 // A pane owns one interactive shell, its controlling PTY, and its terminal screen.
 type pane struct {
-	screen      *vt.Emulator
+	screen      *cvt.Emulator
 	master      *os.File
 	cmd         *exec.Cmd
 	directory   string
@@ -36,6 +38,8 @@ type pane struct {
 	mouseAny    bool
 	mouseSGR    bool
 	focusEvents bool
+	bell        bool   // the program rang the bell; handleOutput passes it on
+	clipboard   string // text the program copied, set by noteClipboard for handleOutput
 	repeated    string // the character a REP sequence repeats, set by noteRepeat for write
 	repeats     int    // how many copies write still has to print
 	stopped     chan struct{}
@@ -52,6 +56,14 @@ type paneEvent struct {
 	output []byte
 	exited bool
 }
+
+// reflowHistory is how many lines above the screen each pane keeps. Narrowing a pane wraps its text
+// onto more rows and pushes the top ones off; this brings them back when the pane widens again.
+const reflowHistory = 200
+
+// unsupportedModes are the private modes cvt knows but v cannot honor. v sends the mouse in cells,
+// not pixels, and noteRepeat needs the live screen, which synchronized output hides.
+var unsupportedModes = []ansi.DECMode{ansi.ModeMouseExtSgrPixel, ansi.ModeSynchronizedOutput}
 
 // openPane starts a shell with its true dimensions before its first prompt is drawn.
 func openPane(shell, directory string, width, height int, events chan<- paneEvent) (*pane, error) {
@@ -77,18 +89,11 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 		return nil, err
 	}
 	p := &pane{
-		screen: vt.NewEmulator(width, height), master: os.NewFile(uintptr(fd), "v-pty"),
+		screen: cvt.NewEmulator(width, height), master: os.NewFile(uintptr(fd), "v-pty"),
 		cmd: cmd, directory: directory, weight: width, stopped: make(chan struct{}),
 		exited: make(chan struct{}), repliesDone: make(chan struct{}), wakeWriter: make(chan struct{}, 1),
 	}
-	// The compositor displays the current screen, so it only needs the minimum history.
-	p.screen.SetScrollbackSize(1)
-	p.screen.SetCallbacks(vt.Callbacks{
-		WorkingDirectory: p.noteDirectory,
-		EnableMode:       func(mode ansi.Mode) { p.noteMode(mode, true) },
-		DisableMode:      func(mode ansi.Mode) { p.noteMode(mode, false) },
-	})
-	p.screen.RegisterCsiHandler('b', p.noteRepeat)
+	p.watchScreen()
 	go p.readOutput(events)
 	go p.writeInput()
 	go p.readReplies()
@@ -103,9 +108,86 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 	return p, nil
 }
 
+// watchScreen connects the emulator to the pane before the first output. openPane calls it once.
+func (p *pane) watchScreen() {
+	p.screen.SetScrollbackSize(reflowHistory)
+	p.screen.SetCallbacks(cvt.Callbacks{
+		Bell:             func() { p.bell = true },
+		WorkingDirectory: p.noteDirectory,
+		WriteClipboard:   p.noteClipboard,
+		EnableMode:       func(mode ansi.Mode) { p.noteMode(mode, true) },
+		DisableMode:      func(mode ansi.Mode) { p.noteMode(mode, false) },
+	})
+	p.screen.RegisterCsiHandler('b', p.noteRepeat)
+	p.hideUnsupported()
+}
+
 // windowSize translates the layout's columns and rows to a PTY window size.
 func windowSize(width, height int) *pty.Winsize {
 	return &pty.Winsize{Cols: uint16(width), Rows: uint16(height)}
+}
+
+// hideUnsupported stops cvt from promising programs what v cannot deliver: v draws only text and
+// passes on keys as the host encodes them. openPane calls it once. cvt runs the handler registered
+// last first, and a handler that returns true keeps cvt's own from running.
+func (p *pane) hideUnsupported() {
+	ignoreCSI := func(ansi.Params) bool { return true }
+	ignoreDCS := func(ansi.Params, []byte) bool { return true }
+	// Key encodings: the kitty keyboard and modifyOtherKeys queries.
+	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'u'), ignoreCSI)
+	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'm'), ignoreCSI)
+	// Images: kitty graphics, sixel, and the sixel limits query.
+	p.screen.RegisterApcHandler(func([]byte) bool { return true })
+	p.screen.RegisterDcsHandler(ansi.Command(0, 0, 'q'), ignoreDCS)
+	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'S'), ignoreCSI)
+	// 24-bit color: Neovim turns it on after either reply, but only the host knows if it works.
+	p.screen.RegisterDcsHandler(ansi.Command(0, '+', 'q'), ignoreDCS)
+	p.screen.RegisterDcsHandler(ansi.Command(0, '$', 'q'), ignoreDCS)
+	p.screen.RegisterCsiHandler('c', p.reportAttributes)
+	p.screen.RegisterCsiHandler(ansi.Command('?', '$', 'p'), p.reportUnsupportedMode)
+	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'h'), dropUnsupportedModes)
+	p.screen.RegisterCsiHandler(ansi.Command('?', 0, 'l'), dropUnsupportedModes)
+}
+
+// reportAttributes answers a device attributes query (DA1) like cvt, but without sixel graphics.
+func (p *pane) reportAttributes(params ansi.Params) bool {
+	if n, _, _ := params.Param(0, 0); n != 0 {
+		return false
+	}
+	// VT220, 132 columns, ANSI color, rectangular editing, clipboard writes.
+	io.WriteString(p.screen.InputPipe(), ansi.PrimaryDeviceAttributes(62, 1, 22, 28, 52))
+	return true
+}
+
+// reportUnsupportedMode answers a mode query (DECRQM) for a mode that v hides from programs.
+func (p *pane) reportUnsupportedMode(params ansi.Params) bool {
+	n, _, _ := params.Param(0, 0)
+	mode := ansi.DECMode(n)
+	if !slices.Contains(unsupportedModes, mode) {
+		return false
+	}
+	io.WriteString(p.screen.InputPipe(), ansi.ReportMode(mode, ansi.ModeNotRecognized))
+	return true
+}
+
+// dropUnsupportedModes blanks the modes v hides, then lets cvt set or reset the others in the sequence.
+func dropUnsupportedModes(params ansi.Params) bool {
+	for i, param := range params {
+		if slices.Contains(unsupportedModes, ansi.DECMode(param.Param(0))) {
+			params[i] = parser.MissingParam
+		}
+	}
+	return false
+}
+
+// noteClipboard keeps the text a program copies with OSC 52 for handleOutput to pass on. Only the
+// last copy in one read counts, so a flood of them cannot stall v. cvt ignores requests to read the
+// clipboard, because no callback answers them.
+func (p *pane) noteClipboard(selection byte, data []byte) {
+	// The other selections are X11's; writing them here would replace the clipboard by surprise.
+	if selection == 'c' && len(data) > 0 {
+		p.clipboard = string(data)
+	}
 }
 
 // noteRepeat records a REP sequence (CSI Ps b) for write to print. The emulator's own handler

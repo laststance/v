@@ -12,8 +12,14 @@ import (
 	"golang.org/x/term"
 )
 
-const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
-const terminalExit = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
+const terminalExit = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+
+// colorQuery asks the host terminal for its text color (OSC 10) and background color (OSC 11).
+const colorQuery = "\x1b]10;?\a\x1b]11;?\a"
+
+// colorTimeout bounds how long a host that ignores colorQuery delays the first shells.
+const colorTimeout = 200 * time.Millisecond
 
 const usage = `v — side-by-side shells
 
@@ -72,13 +78,10 @@ func run() error {
 	defer term.Restore(in, saved)
 	defer fmt.Fprint(os.Stdout, terminalExit)
 	// v writes every cell itself; keep the host terminal from wrapping a full-width row.
-	if _, err := io.WriteString(os.Stdout, terminalEnter); err != nil {
+	if _, err := io.WriteString(os.Stdout, terminalEnter+colorQuery); err != nil {
 		return err
 	}
 	defer m.shutdown()
-	if err := m.start(); err != nil {
-		return err
-	}
 
 	input := make(chan []byte, 4)
 	go func() {
@@ -101,7 +104,21 @@ func run() error {
 	}()
 
 	var decoder inputDecoder
+	early, open := m.awaitColors(input, &decoder, time.After(colorTimeout))
+	if !open {
+		return nil
+	}
+	if err := m.start(); err != nil {
+		return err
+	}
+	for _, replay := range early {
+		replay()
+	}
+
 	var escapeTimeout, frame <-chan time.Time
+	if len(decoder.pending) > 0 {
+		escapeTimeout = time.After(50 * time.Millisecond)
+	}
 	for len(m.panes) > 0 {
 		// Coalesce output bursts and leave an idle screen untouched for native selection.
 		if m.dirty && frame == nil {

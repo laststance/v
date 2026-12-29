@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"image/color"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"charm.land/cvt"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/vt"
 	"github.com/creack/pty"
 )
 
@@ -20,7 +23,7 @@ func TestLastShellReclaimsTheControlsRowAfterCloseOrExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := m.panes[0]
-	outer := vt.NewEmulator(81, 4)
+	outer := cvt.NewEmulator(81, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	drawBottomRow := func() string {
@@ -87,7 +90,7 @@ func TestRepeatedSplitsLeaveOneCtrlGFooterOnTheBottomRow(t *testing.T) {
 	if err := m.start(); err != nil {
 		t.Fatal(err)
 	}
-	outer := vt.NewEmulator(100, 8)
+	outer := cvt.NewEmulator(100, 8)
 	defer outer.Close()
 	outer.Write([]byte(terminalEnter))
 	draw := func() {
@@ -122,7 +125,7 @@ func TestRepeatedSplitsLeaveOneCtrlGFooterOnTheBottomRow(t *testing.T) {
 
 func TestTerminalEnterDisablesHostAutowrap(t *testing.T) {
 	// Arrange
-	outer := vt.NewEmulator(10, 3)
+	outer := cvt.NewEmulator(10, 3)
 	defer outer.Close()
 	outer.Write([]byte(terminalEnter))
 
@@ -151,7 +154,7 @@ func TestNarrowShellShowsSplitErrorUntilTheNextKey(t *testing.T) {
 	keys.feed([]byte("\ax"), false, m.handleInput)
 	p := m.panes[0]
 	m.handleOutput(paneEvent{pane: p, output: []byte("\x1b[4;1Hprompt")})
-	outer := vt.NewEmulator(8, 4)
+	outer := cvt.NewEmulator(8, 4)
 	defer outer.Close()
 	assertBottomRow := func(want string) {
 		t.Helper()
@@ -220,13 +223,13 @@ func TestClosingARightHandSplitRestoresTheOriginalShellAndItsWidth(t *testing.T)
 
 func TestWideCharactersAndTheCursorStayInsideTheirRespectivePanes(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(10, 3), visible: true}
-	right := &pane{screen: vt.NewEmulator(10, 3), visible: true, offset: 11}
+	left := &pane{screen: cvt.NewEmulator(10, 3), visible: true}
+	right := &pane{screen: cvt.NewEmulator(10, 3), visible: true, offset: 11}
 	m := &mux{columns: 21, rows: 4, active: 1, panes: []*pane{left, right}}
 	left.screen.WriteString("\x1b[31m日本\x1b[0m")
 	right.screen.WriteString("R")
 	var output bytes.Buffer
-	outer := vt.NewEmulator(21, 4)
+	outer := cvt.NewEmulator(21, 4)
 
 	// Act
 	if err := m.draw(&output); err != nil {
@@ -247,10 +250,10 @@ func TestWideCharactersAndTheCursorStayInsideTheirRespectivePanes(t *testing.T) 
 
 func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(70, 3), visible: true}
-	right := &pane{screen: vt.NewEmulator(71, 3), visible: true, offset: 71}
+	left := &pane{screen: cvt.NewEmulator(70, 3), visible: true}
+	right := &pane{screen: cvt.NewEmulator(71, 3), visible: true, offset: 71}
 	m := &mux{columns: 142, rows: 4, panes: []*pane{left, right}}
-	outer := vt.NewEmulator(142, 4)
+	outer := cvt.NewEmulator(142, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	drawBottomRow := func() string {
@@ -289,10 +292,10 @@ func TestDividerReachesTheBottomRowWhileCtrlGRevealsTheNextKeys(t *testing.T) {
 // why_new=only the single-shell message path was covered; seam=none; no_claim=message wording
 func TestSplitErrorIsCutToTheWindowWidth(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(8, 3), visible: true}
-	right := &pane{screen: vt.NewEmulator(8, 3), visible: true, offset: 9}
+	left := &pane{screen: cvt.NewEmulator(8, 3), visible: true}
+	right := &pane{screen: cvt.NewEmulator(8, 3), visible: true, offset: 9}
 	m := &mux{columns: 17, rows: 4, panes: []*pane{left, right}}
-	outer := vt.NewEmulator(17, 4)
+	outer := cvt.NewEmulator(17, 4)
 	defer outer.Close()
 	var output bytes.Buffer
 
@@ -315,9 +318,9 @@ func TestSplitErrorIsCutToTheWindowWidth(t *testing.T) {
 // why_new=narrow test shows only the first whole group; seam=none; no_claim=colors
 func TestSingleShellCtrlGListsOnlyUsableKeysUntilEsc(t *testing.T) {
 	// Arrange
-	only := &pane{screen: vt.NewEmulator(40, 4), visible: true}
+	only := &pane{screen: cvt.NewEmulator(40, 4), visible: true}
 	m := &mux{columns: 40, rows: 4, panes: []*pane{only}}
-	outer := vt.NewEmulator(40, 4)
+	outer := cvt.NewEmulator(40, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	drawBottomRow := func() string {
@@ -351,12 +354,12 @@ func TestSingleShellCtrlGListsOnlyUsableKeysUntilEsc(t *testing.T) {
 // why_new=no test had rows==1 with panes; seam=none; no_claim=other heights
 func TestOneRowSplitWindowKeepsShellOutputAndDividerInsteadOfControls(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(10, 1), visible: true}
-	right := &pane{screen: vt.NewEmulator(10, 1), visible: true, offset: 11}
+	left := &pane{screen: cvt.NewEmulator(10, 1), visible: true}
+	right := &pane{screen: cvt.NewEmulator(10, 1), visible: true, offset: 11}
 	left.screen.WriteString("A")
 	right.screen.WriteString("B")
 	m := &mux{columns: 21, rows: 1, panes: []*pane{left, right}}
-	outer := vt.NewEmulator(21, 1)
+	outer := cvt.NewEmulator(21, 1)
 	defer outer.Close()
 	var output bytes.Buffer
 
@@ -394,11 +397,11 @@ func TestOnlyDividersWithABlankCellAfterTheFooterReachTheBottomRow(t *testing.T)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange
-			first := &pane{screen: vt.NewEmulator(tc.leftWidth, 3), visible: true}
-			second := &pane{screen: vt.NewEmulator(21, 3), visible: true, offset: tc.leftWidth + 1}
-			third := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: tc.leftWidth + 23}
+			first := &pane{screen: cvt.NewEmulator(tc.leftWidth, 3), visible: true}
+			second := &pane{screen: cvt.NewEmulator(21, 3), visible: true, offset: tc.leftWidth + 1}
+			third := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: tc.leftWidth + 23}
 			m := &mux{columns: tc.leftWidth + 43, rows: 4, panes: []*pane{first, second, third}}
-			outer := vt.NewEmulator(m.columns, 4)
+			outer := cvt.NewEmulator(m.columns, 4)
 			defer outer.Close()
 			var output bytes.Buffer
 
@@ -421,8 +424,8 @@ func TestOnlyDividersWithABlankCellAfterTheFooterReachTheBottomRow(t *testing.T)
 // seam=none; no_claim=no current message source carries shell-written text (split errors read "fork/exec /bin/sh: ...")
 func TestControlsRowNeverPassesControlCharactersFromAMessage(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(40, 3), visible: true}
-	right := &pane{screen: vt.NewEmulator(40, 3), visible: true, offset: 41}
+	left := &pane{screen: cvt.NewEmulator(40, 3), visible: true}
+	right := &pane{screen: cvt.NewEmulator(40, 3), visible: true, offset: 41}
 	m := &mux{columns: 81, rows: 4, panes: []*pane{left, right}}
 	m.message = "chdir /tmp/\x1b[2Jx: no such file or directory"
 	var output bytes.Buffer
@@ -436,7 +439,7 @@ func TestControlsRowNeverPassesControlCharactersFromAMessage(t *testing.T) {
 	if bytes.Contains(output.Bytes(), []byte("\x1b[2J")) {
 		t.Fatalf("frame passes the message's clear-screen sequence to the terminal: %q", output.String())
 	}
-	outer := vt.NewEmulator(81, 4)
+	outer := cvt.NewEmulator(81, 4)
 	defer outer.Close()
 	outer.Write(output.Bytes())
 	want := " chdir /tmp/[2Jx: no such file or directory"
@@ -447,14 +450,14 @@ func TestControlsRowNeverPassesControlCharactersFromAMessage(t *testing.T) {
 
 func TestClickingAPaneMovesFocusAndHardwareCursorAcrossSplits(t *testing.T) {
 	// Arrange: three panes across 62 columns (20 + │ + 20 + │ + 20), 4 rows (3 shell + 1 footer).
-	first := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	second := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
-	third := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 42}
+	first := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	second := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
+	third := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 42}
 	first.screen.WriteString("L")
 	second.screen.WriteString("M")
 	third.screen.WriteString("R")
 	m := &mux{columns: 62, rows: 4, active: 0, panes: []*pane{first, second, third}}
-	outer := vt.NewEmulator(62, 4)
+	outer := cvt.NewEmulator(62, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	draw := func() {
@@ -522,12 +525,12 @@ func TestClickingAPaneMovesFocusAndHardwareCursorAcrossSplits(t *testing.T) {
 
 func TestDraggingAcrossShellTextSelectsAndCopiesIt(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("copy-target")
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
-	outer := vt.NewEmulator(41, 4)
+	outer := cvt.NewEmulator(41, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	var frame bytes.Buffer
@@ -571,8 +574,8 @@ func TestDraggingAcrossShellTextSelectsAndCopiesIt(t *testing.T) {
 
 func TestDraggingBackwardsAcrossLinesCopiesTextInReadingOrder(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("abc\r\ndef")
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
@@ -589,8 +592,8 @@ func TestDraggingBackwardsAcrossLinesCopiesTextInReadingOrder(t *testing.T) {
 
 func TestDraggingAcrossWideCharactersCopiesWholeGlyphs(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("日本語")
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
@@ -607,7 +610,7 @@ func TestDraggingAcrossWideCharactersCopiesWholeGlyphs(t *testing.T) {
 	if err := m.draw(&frame); err != nil {
 		t.Fatal(err)
 	}
-	outer := vt.NewEmulator(41, 4)
+	outer := cvt.NewEmulator(41, 4)
 	defer outer.Close()
 	outer.Write(frame.Bytes())
 	for _, x := range []int{0, 2} {
@@ -623,8 +626,8 @@ func TestDraggingAcrossWideCharactersCopiesWholeGlyphs(t *testing.T) {
 
 func TestDraggingBeyondPaneEdgeClampsSelectionToOriginatingPane(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("abcdefghijklmnopqrst")
 	right.screen.WriteString("RIGHT")
 	copied := ""
@@ -642,8 +645,8 @@ func TestDraggingBeyondPaneEdgeClampsSelectionToOriginatingPane(t *testing.T) {
 
 func TestClickingWithoutDraggingDoesNotCopyOrLeaveSelection(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("copy-target")
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
@@ -666,8 +669,8 @@ func TestClickingWithoutDraggingDoesNotCopyOrLeaveSelection(t *testing.T) {
 
 func TestDraggingInMouseEnabledChildForwardsMotionInsteadOfSelecting(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	left := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
 	copied := ""
 	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
 	var keys inputDecoder
@@ -738,9 +741,9 @@ func TestMouseReportingFollowsSplitStateAndDisablesOnSinglePane(t *testing.T) {
 
 func TestChildMouseAndFocusEventsForwardOnlyWhenOptedIn(t *testing.T) {
 	// Arrange: left is a plain shell (no mouse/focus modes), right opts into SGR mouse and focus events.
-	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41}
-	right.screen.SetCallbacks(vt.Callbacks{
+	left := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 41}
+	right.screen.SetCallbacks(cvt.Callbacks{
 		EnableMode:  func(mode ansi.Mode) { right.noteMode(mode, true) },
 		DisableMode: func(mode ansi.Mode) { right.noteMode(mode, false) },
 	})
@@ -789,7 +792,7 @@ func TestChildMouseAndFocusEventsForwardOnlyWhenOptedIn(t *testing.T) {
 
 func TestLegacyX10ChildMouseForwardingPreservesRawBytesPastColumn95(t *testing.T) {
 	// Arrange: wide pane with X10 mouse mode only (no SGR); column 101 (0-based 100) encodes as raw 0x85.
-	p := &pane{screen: vt.NewEmulator(120, 5), visible: true, offset: 0, mouseNormal: true}
+	p := &pane{screen: cvt.NewEmulator(120, 5), visible: true, offset: 0, mouseNormal: true}
 	m := &mux{columns: 120, rows: 6, active: 0, panes: []*pane{p}}
 
 	// Act
@@ -830,6 +833,16 @@ func TestRepeatedBorderCharactersKeepTheirGlyph(t *testing.T) {
 			want:   "-----ab",
 		},
 		{
+			name:   "a border inside a synchronized update",
+			output: []string{"ok\r\n\x1b[?2026h─\x1b[9b"},
+			want:   "──────────",
+		},
+		{
+			name:   "a synchronized update that also hides the cursor",
+			output: []string{"ok\r\n\x1b[?25;2026h─\x1b[9b\x1b[?2026l"},
+			want:   "──────────",
+		},
+		{
 			name:   "a repeat at the start of a row has nothing to repeat",
 			output: []string{"\x1b[2;1H\x1b[3bok"},
 			want:   "ok",
@@ -849,7 +862,7 @@ func TestRepeatedBorderCharactersKeepTheirGlyph(t *testing.T) {
 			if err := m.start(); err != nil {
 				t.Fatal(err)
 			}
-			outer := vt.NewEmulator(81, 6)
+			outer := cvt.NewEmulator(81, 6)
 			defer outer.Close()
 
 			// Act
@@ -871,8 +884,8 @@ func TestRepeatedBorderCharactersKeepTheirGlyph(t *testing.T) {
 
 func TestDragLeavingAMouseAppPaneStillEndsInThatApp(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0, mouseButton: true, mouseSGR: true}
-	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	left := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 0, mouseButton: true, mouseSGR: true}
+	right := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
 	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}}
 	var keys inputDecoder
 
@@ -890,8 +903,8 @@ func TestDragLeavingAMouseAppPaneStillEndsInThatApp(t *testing.T) {
 
 func TestDragStartingOnAnUnfocusedMouseAppReachesItWhole(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	left := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
 	m := &mux{columns: 81, rows: 6, active: 0, panes: []*pane{left, right}}
 	var keys inputDecoder
 
@@ -906,8 +919,8 @@ func TestDragStartingOnAnUnfocusedMouseAppReachesItWhole(t *testing.T) {
 
 func TestDragStartingOnTheDividerSendsNothingToAMouseApp(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
+	left := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(40, 5), visible: true, offset: 41, mouseButton: true, mouseSGR: true}
 	m := &mux{columns: 81, rows: 6, active: 1, panes: []*pane{left, right}}
 	var keys inputDecoder
 
@@ -960,12 +973,12 @@ func TestLastPaneKeepsTheMouseOnlyWhileItsAppAsksForIt(t *testing.T) {
 
 func TestDragCopiesWhileOtherRowsKeepUpdating(t *testing.T) {
 	// Arrange
-	left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-	right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
+	left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+	right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
 	left.screen.WriteString("copy-target")
 	copied := ""
 	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
-	outer := vt.NewEmulator(41, 4)
+	outer := cvt.NewEmulator(41, 4)
 	defer outer.Close()
 	var keys inputDecoder
 	highlighted := func() bool {
@@ -1019,9 +1032,9 @@ func TestWheelScrollsFullScreenAppsThatDoNotReadTheMouse(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange
-			left := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 0}
-			right := &pane{screen: vt.NewEmulator(20, 3), visible: true, offset: 21}
-			left.screen.SetCallbacks(vt.Callbacks{
+			left := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 0}
+			right := &pane{screen: cvt.NewEmulator(20, 3), visible: true, offset: 21}
+			left.screen.SetCallbacks(cvt.Callbacks{
 				EnableMode:  func(mode ansi.Mode) { left.noteMode(mode, true) },
 				DisableMode: func(mode ansi.Mode) { left.noteMode(mode, false) },
 			})
@@ -1037,5 +1050,367 @@ func TestWheelScrollsFullScreenAppsThatDoNotReadTheMouse(t *testing.T) {
 				t.Errorf("app received %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// newProgramPane returns a pane without a shell, so a test can play the program: write output with
+// pane.write or mux.handleOutput, and read what the program would receive from pane.queued.
+func newProgramPane(width, height, offset int) *pane {
+	p := &pane{screen: cvt.NewEmulator(width, height), visible: true, offset: offset, repliesDone: make(chan struct{})}
+	p.watchScreen()
+	go p.readReplies()
+	return p
+}
+
+// received ends the pane's replies and returns everything the program was sent.
+func received(p *pane) string {
+	p.screen.Close()
+	<-p.repliesDone
+	return p.queued.String()
+}
+
+func TestProgramsAreOnlyPromisedWhatVCanDeliver(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{name: "device attributes list the clipboard but no sixel images", query: "\x1b[c", want: "\x1b[?62;1;22;28;52c"},
+		{name: "kitty keyboard query stays unanswered", query: "\x1b[?u", want: ""},
+		{name: "modifyOtherKeys query stays unanswered", query: "\x1b[?4m", want: ""},
+		{name: "kitty graphics query stays unanswered", query: "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", want: ""},
+		{name: "sixel limits query stays unanswered", query: "\x1b[?2;1;0S", want: ""},
+		{name: "24-bit color capability query stays unanswered", query: "\x1bP+q524742\x1b\\", want: ""},
+		{name: "24-bit color style query stays unanswered", query: "\x1b[48;2;1;2;3m\x1bP$qm\x1b\\", want: ""},
+		{name: "synchronized output is not recognized", query: "\x1b[?2026$p", want: "\x1b[?2026;0$y"},
+		{name: "pixel mouse is not recognized", query: "\x1b[?1016$p", want: "\x1b[?1016;0$y"},
+		{name: "bracketed paste is available", query: "\x1b[?2004$p", want: "\x1b[?2004;2$y"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			p := newProgramPane(40, 5, 0)
+
+			// Act
+			p.write([]byte(tc.query))
+
+			// Assert
+			if got := received(p); got != tc.want {
+				t.Errorf("program received %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProgramAskingForPixelMouseStillGetsCellPositions(t *testing.T) {
+	// Arrange
+	app := newProgramPane(40, 5, 0)
+	m := &mux{columns: 40, rows: 5, active: 0, panes: []*pane{app}}
+	app.write([]byte("\x1b[?1000h\x1b[?1006h\x1b[?1016h"))
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b[<0;5;3M"), false, m.handleInput)
+
+	// Assert
+	if got, want := received(app), "\x1b[<0;5;3M"; got != want {
+		t.Errorf("program received %q, want %q", got, want)
+	}
+}
+
+func TestTextWrappedByANarrowPaneComesBackWhenThePaneWidens(t *testing.T) {
+	// Arrange: each of the three lines needs two rows once the pane is 20 columns wide.
+	m := newMux(81, 5)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	left := m.panes[0]
+	m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[H\x1b[2Jfirst line of thirty columns..\r\nsecond line of thirty columns.\r\nthird line of thirty columns..\r\n$ ")})
+
+	// Act: split the left pane, then close the new pane.
+	m.handleInput(splitPane, nil)
+	m.handleInput(closePane, nil)
+
+	// Assert
+	want := "first line of thirty columns..\nsecond line of thirty columns.\nthird line of thirty columns..\n$"
+	if got := left.screen.String(); got != want {
+		t.Errorf("pane displays %q after closing the split, want %q", got, want)
+	}
+}
+
+func TestProgramsCanWriteTheClipboardButNotReadIt(t *testing.T) {
+	cases := []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{name: "text a program copies", output: "\x1b]52;c;aGVsbG8=\a", want: "hello"},
+		{name: "text without a named selection, as tmux sends it", output: "\x1b]52;;aGVsbG8=\x1b\\", want: "hello"},
+		{name: "the last of several copies", output: "\x1b]52;c;b25l\a\x1b]52;c;dHdv\a", want: "two"},
+		{name: "the X11 primary selection", output: "\x1b]52;p;aGVsbG8=\a", want: "user text"},
+		{name: "a request to clear the clipboard", output: "\x1b]52;c;\a", want: "user text"},
+		{name: "invalid base64", output: "\x1b]52;c;%%%\a", want: "user text"},
+		{name: "a request to read the clipboard", output: "\x1b]52;c;?\a", want: "user text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: the program runs in the pane that does not have the focus.
+			left, app := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+			clipboard := "user text"
+			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, app}, copyToClipboard: func(text string) { clipboard = text }}
+
+			// Act
+			m.handleOutput(paneEvent{pane: app, output: []byte(tc.output)})
+
+			// Assert
+			if clipboard != tc.want {
+				t.Errorf("clipboard holds %q, want %q", clipboard, tc.want)
+			}
+			if got := received(app); got != "" {
+				t.Errorf("program received %q, want no clipboard contents", got)
+			}
+		})
+	}
+}
+
+func TestProgramCopyAlsoReachesHostsThatSupportOSC52(t *testing.T) {
+	// Arrange
+	app := newProgramPane(20, 3, 0)
+	m := &mux{columns: 20, rows: 3, active: 0, panes: []*pane{app}}
+	var frame bytes.Buffer
+
+	// Act
+	m.handleOutput(paneEvent{pane: app, output: []byte("\x1b]52;c;aGVsbG8=\a")})
+	if err := m.draw(&frame); err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert
+	if want := "\x1b]52;c;aGVsbG8=\a"; !strings.Contains(frame.String(), want) {
+		t.Errorf("frame %q does not pass on the copy %q", frame.String(), want)
+	}
+}
+
+func TestBellInAnyPaneRingsTheHostTerminalOnce(t *testing.T) {
+	// Arrange
+	left, app := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, app}}
+	draw := func() string {
+		t.Helper()
+		var frame bytes.Buffer
+		if err := m.draw(&frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame.String()
+	}
+	draw()
+
+	// Act: the bell changes nothing on screen.
+	m.handleOutput(paneEvent{pane: app, output: []byte("\a")})
+	rung, next := draw(), draw()
+
+	// Assert
+	if got := strings.Count(rung, "\a"); got != 1 {
+		t.Errorf("host received %d bells in %q, want 1", got, rung)
+	}
+	if next != "" {
+		t.Errorf("next frame sends %q, want nothing", next)
+	}
+
+	// Act: a window title ends with the same byte but is no bell.
+	m.handleOutput(paneEvent{pane: app, output: []byte("\x1b]0;title\a")})
+
+	// Assert
+	if frame := draw(); strings.Contains(frame, "\a") {
+		t.Errorf("setting a title rang the bell: %q", frame)
+	}
+}
+
+func TestFocusedProgramHearsWhenTheWindowLosesAndGainsFocus(t *testing.T) {
+	// Arrange: both programs ask for focus reports; the left one has the focus.
+	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left.write([]byte("\x1b[?1004h"))
+	right.write([]byte("\x1b[?1004h"))
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act: some hosts report the current focus first; then the window loses and regains it.
+	keys.feed([]byte("\x1b[I\x1b[O\x1b[I"), false, m.handleInput)
+
+	// Assert
+	if got, want := received(left), "\x1b[O\x1b[I"; got != want {
+		t.Errorf("focused program received %q, want %q", got, want)
+	}
+	if got := received(right); got != "" {
+		t.Errorf("unfocused program received %q, want nothing", got)
+	}
+	if !strings.Contains(terminalEnter, "\x1b[?1004h") {
+		t.Errorf("terminalEnter %q does not ask the host for focus reports", terminalEnter)
+	}
+	if !strings.Contains(terminalExit, "\x1b[?1004l") {
+		t.Errorf("terminalExit %q leaves focus reports on", terminalExit)
+	}
+}
+
+func TestPaneSwitchInABackgroundWindowReportsFocusOnlyOnceTheWindowIsBack(t *testing.T) {
+	// Arrange
+	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	left.write([]byte("\x1b[?1004h"))
+	right.write([]byte("\x1b[?1004h"))
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}}
+	var keys inputDecoder
+
+	// Act: the window loses the focus, v moves to the right pane, and the window comes back.
+	keys.feed([]byte("\x1b[O"), false, m.handleInput)
+	m.focus(1)
+	whileInBackground := right.queued.String()
+	keys.feed([]byte("\x1b[I"), false, m.handleInput)
+
+	// Assert
+	if whileInBackground != "" {
+		t.Errorf("program received %q while the window was in the background, want nothing", whileInBackground)
+	}
+	if got, want := received(right), "\x1b[I"; got != want {
+		t.Errorf("newly focused program received %q, want %q", got, want)
+	}
+	if got, want := received(left), "\x1b[O"; got != want {
+		t.Errorf("program that had the focus received %q, want a single focus-out %q", got, want)
+	}
+}
+
+func TestProgramsSeeTheHostTerminalColors(t *testing.T) {
+	// Arrange: a light host answers both queries before the shells start.
+	m := newMux(81, 5)
+	m.shell = "/bin/sh"
+	defer m.shutdown()
+	var decoder inputDecoder
+	input := make(chan []byte, 2)
+	input <- []byte("\x1b]10;rgb:1111/2222/3333\a\x1b]11;rgb:ffff/")
+	input <- []byte("ffff/eeee\x1b\\")
+
+	// Act
+	if _, open := m.awaitColors(input, &decoder, time.After(5*time.Second)); !open {
+		t.Fatal("awaitColors reports a closed terminal")
+	}
+	if err := m.start(); err != nil {
+		t.Fatal(err)
+	}
+	m.handleInput(splitPane, nil)
+
+	// Assert: every pane reports the host's colors, including one opened later.
+	for i, p := range m.panes {
+		if got, want := color.RGBAModel.Convert(p.screen.ForegroundColor()), (color.RGBA{0x11, 0x22, 0x33, 0xff}); got != want {
+			t.Errorf("pane %d reports text color %v, want %v", i, got, want)
+		}
+		if got, want := color.RGBAModel.Convert(p.screen.BackgroundColor()), (color.RGBA{0xff, 0xff, 0xee, 0xff}); got != want {
+			t.Errorf("pane %d reports background color %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestKeysTypedWhileVStartsReachTheFirstShell(t *testing.T) {
+	// Arrange
+	m := &mux{columns: 20, rows: 3}
+	input := make(chan []byte, 2)
+	input <- []byte("ls\x1b]10;rgb:0000/0000/0000\a -l")
+	input <- []byte("\r\x1b]11;rgb:ffff/ffff/ffff\a")
+
+	// Act
+	early, open := m.awaitColors(input, &inputDecoder{}, time.After(5*time.Second))
+	shell := newProgramPane(20, 3, 0)
+	m.panes = []*pane{shell}
+	for _, replay := range early {
+		replay()
+	}
+
+	// Assert
+	if !open {
+		t.Error("awaitColors reports a closed terminal")
+	}
+	if got, want := received(shell), "ls -l\r"; got != want {
+		t.Errorf("shell received %q, want %q", got, want)
+	}
+}
+
+func TestLateColorReplyReachesProgramsAlreadyRunning(t *testing.T) {
+	// Arrange: the host did not answer in time, so the pane answers with black.
+	app := newProgramPane(20, 3, 0)
+	m := &mux{columns: 20, rows: 3, active: 0, panes: []*pane{app}}
+	timeout := make(chan time.Time, 1)
+	timeout <- time.Time{}
+	if _, open := m.awaitColors(nil, &inputDecoder{}, timeout); !open {
+		t.Fatal("awaitColors reports a closed terminal")
+	}
+	app.write([]byte("\x1b]11;?\a"))
+	var keys inputDecoder
+
+	// Act
+	keys.feed([]byte("\x1b]11;rgb:ffff/ffff/ffff\a"), false, m.handleInput)
+	app.write([]byte("\x1b]11;?\a"))
+
+	// Assert
+	want := "\x1b]11;rgb:0000/0000/0000\a" + "\x1b]11;rgb:ffff/ffff/ffff\a"
+	if got := received(app); got != want {
+		t.Errorf("program received %q, want %q", got, want)
+	}
+}
+
+func TestDragWithoutAButtonReleaseIsCopiedByTheNextInput(t *testing.T) {
+	cases := []struct {
+		name            string
+		next            string
+		wantShell       string
+		wantHighlighted bool
+	}{
+		{name: "a key", next: "x", wantShell: "x"},
+		{name: "Ctrl+G", next: "\a"},
+		{name: "a click", next: "\x1b[<0;10;2M\x1b[<0;10;2m"},
+		{name: "a click with the right button", next: "\x1b[<2;10;2M", wantHighlighted: true},
+		{name: "switching to another app", next: "\x1b[O", wantHighlighted: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: drag over "copy"; the release never comes and the program redraws the row.
+			left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+			var copies []string
+			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copies = append(copies, text) }}
+			m.handleOutput(paneEvent{pane: left, output: []byte("copy-target")})
+			var keys inputDecoder
+			keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;4;1M"), false, m.handleInput)
+			m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[1;1Hdone-target")})
+
+			// Act
+			keys.feed([]byte(tc.next), false, m.handleInput)
+
+			// Assert
+			if !slices.Equal(copies, []string{"copy"}) {
+				t.Errorf("copied %q, want one copy of the dragged text %q", copies, "copy")
+			}
+			if got := received(left); got != tc.wantShell {
+				t.Errorf("shell received %q, want %q", got, tc.wantShell)
+			}
+			if highlighted := m.selection != nil; highlighted != tc.wantHighlighted {
+				t.Errorf("highlight visible is %v, want %v", highlighted, tc.wantHighlighted)
+			}
+		})
+	}
+}
+
+func TestClickWithoutAButtonReleaseCopiesNothing(t *testing.T) {
+	// Arrange
+	left, right := newProgramPane(20, 3, 0), newProgramPane(20, 3, 21)
+	copied := ""
+	m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copied = text }}
+	m.handleOutput(paneEvent{pane: left, output: []byte("copy-target")})
+	var keys inputDecoder
+
+	// Act: press without moving, lose the release, then type.
+	keys.feed([]byte("\x1b[<0;1;1Mx"), false, m.handleInput)
+
+	// Assert
+	if copied != "" {
+		t.Errorf("click copied %q, want the clipboard unchanged", copied)
 	}
 }

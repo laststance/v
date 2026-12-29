@@ -179,11 +179,15 @@ func (m *mux) draw(out io.Writer) error {
 		clipboard = osc52Copy(m.pendingOSC52)
 		m.pendingOSC52 = ""
 	}
-	if changes.Len() == 0 && cursor == m.cursor && mouse == "" && clipboard == "" {
+	bell := ""
+	if m.bell {
+		bell, m.bell = "\a", false
+	}
+	if changes.Len() == 0 && cursor == m.cursor && mouse == "" && clipboard == "" && bell == "" {
 		return nil
 	}
 	m.cursor = cursor
-	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor+clipboard); err != nil {
+	if _, err := io.WriteString(out, "\x1b[?25l"+changes.String()+mouse+cursor+clipboard+bell); err != nil {
 		return err
 	}
 	m.mouseTracking = wantMouse
