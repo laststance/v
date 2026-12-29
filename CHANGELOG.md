@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `v --version`, or `v -v`, prints the version you have installed.
+
+### Changed
+
+- `v --help` starts with the version and the project URL, then lists usage, controls, mouse actions, and options in aligned columns. Titles, keys, and options are bold in a terminal and plain text in a pipe.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added

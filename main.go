@@ -21,27 +21,16 @@ const colorQuery = "\x1b]10;?\a\x1b]11;?\a"
 // colorTimeout bounds how long a host that ignores colorQuery delays the first shells.
 const colorTimeout = 200 * time.Millisecond
 
-const usage = `v — side-by-side shells
-
-Run v in a terminal to open two shells in the current directory.
-Click a pane to focus it while split, or press Ctrl+G, release it, then press one key:
-
-  Left or Ctrl+B    Focus the pane on the left
-  Right or Ctrl+F   Focus the pane on the right
-  s                 Split the focused pane to its right
-  - / +             Narrow / widen the focused pane
-  x                 Close the focused pane
-  Ctrl+G            Send a literal Ctrl+G to the shell
-  Esc               Cancel
-
-You can also type exit in a shell. Closing the last pane returns to your prompt.
-In Terminal.app, drag across text while split to select and copy it. Command+V pastes.
-`
-
 func main() {
-	if len(os.Args) == 2 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
-		fmt.Print(usage)
-		return
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "-h", "--help":
+			printHelp()
+			return
+		case "-v", "--version":
+			fmt.Println(versionLine(moduleVersion()))
+			return
+		}
 	}
 	if len(os.Args) != 1 {
 		fmt.Fprintln(os.Stderr, "Usage: v  (v --help for controls)")
