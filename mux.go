@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image/color"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -30,14 +31,25 @@ type mux struct {
 	previous        []string
 	cursor          string
 	mouseTracking   bool
+	leftDown        bool        // the left button is down, as far as v knows
+	pressDue        bool        // the host never got a release, so it may not pass on the next press
+	pointer         cellPoint   // where the last mouse report was, on the outer screen
+	offPane         *mouseEvent // a left press on a divider or the controls row
 	grab            *mouseGrab
 	selection       *selection
+	dragMoved       bool // the highlight changed; run copies it once the pointer rests
 	pendingOSC52    string
 	copyToClipboard func(string)
 	bell            bool        // a program rang the bell; the next frame passes it on
 	inBackground    bool        // the host terminal's window lost focus, so no pane has it
 	foreground      color.Color // the host's own colors, nil until it reports them
 	background      color.Color
+	askColors       bool   // the next frame asks the host for its colors again
+	colorsDue       int    // how many color replies the host still owes
+	title           string // the window title the host shows for v, empty for its own
+	titleSaved      bool   // the host was asked to keep its own title for the end
+	cursorShape     int    // the DECSCUSR number the host has, 0 for its own shape
+	directory       string // v's own current directory; see followDirectory
 }
 
 // mouseGrab ties a held button to the pane it was pressed in, so that pane sees the whole drag
@@ -81,6 +93,10 @@ func (m *mux) start() error {
 
 // openShell starts a shell whose programs see the host's colors. start and split call it.
 func (m *mux) openShell(directory string, width int) (*pane, error) {
+	// A shell can still be in a directory that someone deleted. Start in the closest one that is left.
+	for _, err := os.Stat(directory); err != nil && directory != filepath.Dir(directory); _, err = os.Stat(directory) {
+		directory = filepath.Dir(directory)
+	}
 	p, err := openPane(m.shell, directory, width, m.splitHeight(), m.events)
 	if err == nil {
 		m.shareColors(p)
@@ -98,6 +114,7 @@ func (m *mux) shareColors(p *pane) {
 // noteHostColor stores one color reply from the host, such as "\x1b]11;rgb:ffff/ffff/ffff\a".
 // A slow host can answer after the shells started, so it updates open panes too.
 func (m *mux) noteHostColor(reply []byte) {
+	m.colorsDue = max(0, m.colorsDue-1)
 	number, value, _ := strings.Cut(strings.TrimRight(string(reply), "\a\x1b\\"), ";")
 	reported := ansi.XParseColor(value)
 	if reported == nil {
@@ -140,6 +157,39 @@ func (m *mux) awaitColors(input <-chan []byte, decoder *inputDecoder, timeout <-
 	return early, true
 }
 
+// lateColors reads the color replies that the host still owes, until timeout fires. run calls it before
+// v ends, because a late reply would land in the user's shell as typed text. It does not wait for a host
+// that never answers.
+func (m *mux) lateColors(input <-chan []byte, decoder *inputDecoder, timeout <-chan time.Time) {
+	for m.colorsDue > 0 && (m.foreground != nil || m.background != nil) {
+		select {
+		case keyBytes, open := <-input:
+			if !open {
+				return
+			}
+			decoder.feed(keyBytes, false, func(kind inputKind, data []byte) {
+				if kind == hostColor {
+					m.noteHostColor(data)
+				}
+			})
+		case <-timeout:
+			return
+		}
+	}
+}
+
+// followDirectory moves v itself to the focused pane's directory. herdr opens a new tab in the
+// directory of the program in front, and that is v. run calls it after each frame.
+func (m *mux) followDirectory() {
+	if len(m.panes) == 0 {
+		return
+	}
+	directory := m.panes[m.active].workingDirectory()
+	if directory != m.directory && os.Chdir(directory) == nil {
+		m.directory = directory
+	}
+}
+
 // splitHeight reserves the controls row while keeping at least one shell row.
 // New shells need this size before they join the layout and draw their first prompt.
 func (m *mux) splitHeight() int { return max(1, m.rows-1) }
@@ -154,7 +204,10 @@ func (m *mux) height() int {
 
 // layout scales the preferred widths to the outer TTY and notifies each visible shell.
 func (m *mux) layout() {
-	m.clearSelection()
+	if m.selection != nil && !m.selection.active {
+		m.clearSelection()
+	}
+	defer m.keepDrag()
 	m.dirty = true
 	cells := m.columns - len(m.panes) + 1
 	compact := cells < len(m.panes)
@@ -184,6 +237,22 @@ func (m *mux) layout() {
 	}
 }
 
+// keepDrag goes on with an open drag after the panes changed size, for example because another shell
+// exited. When its text moved or its pane is gone, it copies what the drag held and ends it. layout
+// calls it last.
+func (m *mux) keepDrag() {
+	s := m.selection
+	if s == nil {
+		return
+	}
+	start, end := s.ordered()
+	if slices.Contains(m.panes, s.pane) && s.pane.visible && (s.anchor == s.head || selectionText(s.pane, start, end) == s.text) {
+		return
+	}
+	m.finishLostDrag()
+	m.clearSelection()
+}
+
 // rememberWidths makes the current column sizes the baseline for a manual layout change.
 func (m *mux) rememberWidths() {
 	if m.columns < 2*len(m.panes)-1 {
@@ -203,7 +272,7 @@ func (m *mux) split() {
 		return
 	}
 	right := (width - 1) / 2
-	added, err := m.openShell(p.directory, right)
+	added, err := m.openShell(p.workingDirectory(), right)
 	if err != nil {
 		m.message = err.Error()
 		return
@@ -329,18 +398,40 @@ func (m *mux) windowFocus(focused bool) {
 	m.inBackground = false
 	m.reportFocus(m.panes[m.active], focused)
 	m.inBackground = !focused
-	if !focused {
+	if focused {
+		// The user may have changed the window's colors in the meantime.
+		m.askColors, m.dirty = true, true
+	} else {
 		// Copy now, because the paste may come in another app.
 		m.finishLostDrag()
 	}
 }
 
-// handleMouse focuses panes, forwards mouse events to opted-in children, and
-// turns drags in ordinary shells into terminal selections.
+// handleMouse focuses panes, forwards mouse events to opted-in children, turns drags in ordinary shells
+// into terminal selections, and moves shell panes through their history with the wheel.
+//
+// Terminal.app can lose the button release at the end of a drag. The pointer then moves with no button
+// down, which is how v finds out. herdr loses more: it keeps the next press to itself too.
 func (m *mux) handleMouse(ev mouseEvent) {
+	defer func() { m.pointer = cellPoint{ev.x, ev.y} }()
+	switch {
+	case ev.isHover() && m.leftDown:
+		m.endLostDrag()
+	case ev.isPrimaryPress():
+		m.leftDown, m.pressDue = true, false
+	case ev.isPrimary() && m.pressDue && (!ev.release || m.pointer == cellPoint{ev.x, ev.y}):
+		// This drag or click has no press. The pointer was last seen where the button went down.
+		// A release anywhere else is no click: herdr also sends one when its window loses the focus.
+		m.handleMouse(mouseEvent{button: ev.button &^ mouseMotionBit, x: m.pointer.x, y: m.pointer.y})
+	}
+	if ev.release && ev.isPrimary() {
+		m.leftDown = false
+	}
+
 	idx := m.paneAt(ev.x, ev.y)
 	if ev.isPress() {
 		m.finishLostDrag()
+		m.offPane = nil
 	}
 	switch {
 	case ev.isPrimaryPress():
@@ -350,6 +441,7 @@ func (m *mux) handleMouse(ev mouseEvent) {
 			m.message, m.dirty = "", true
 		}
 		if idx < 0 {
+			m.offPane = &ev
 			return
 		}
 		focusChanged := idx != m.active
@@ -367,13 +459,19 @@ func (m *mux) handleMouse(ev mouseEvent) {
 		if !focusChanged {
 			p.sendMouse(ev)
 		}
+	case ev.isHover():
+		if idx >= 0 {
+			m.panes[idx].sendMouse(ev)
+		}
+	case ev.isMotion() && m.offPane != nil:
+		m.startOffPane(idx, ev)
 	case ev.isMotion() && m.selection != nil && m.selection.active:
 		m.updateSelection(ev.x, ev.y)
 	case ev.release && m.selection != nil && m.selection.active:
 		m.finishSelection(ev.x, ev.y)
 	case ev.isWheel():
-		if idx >= 0 {
-			m.panes[idx].sendWheel(ev)
+		if idx >= 0 && m.panes[idx].sendWheel(ev) {
+			m.dirty = true
 		}
 	case ev.isPress():
 		if idx >= 0 && idx == m.active {
@@ -383,6 +481,37 @@ func (m *mux) handleMouse(ev mouseEvent) {
 	case m.grab != nil:
 		m.continueGrab(ev)
 	}
+	if ev.release {
+		m.offPane = nil
+	}
+}
+
+// endLostDrag ends a drag whose release got lost, once the pointer moves with no button down.
+func (m *mux) endLostDrag() {
+	m.leftDown, m.pressDue, m.offPane = false, true, nil
+	m.finishLostDrag()
+	if m.grab != nil {
+		// The program still waits for the button to come up.
+		m.continueGrab(mouseEvent{button: m.grab.press.button, x: m.pointer.x, y: m.pointer.y, release: true})
+	}
+}
+
+// startOffPane selects from the edge of the pane that a drag enters after a press just outside it.
+// Text in a right-hand pane starts next to the divider, so a press one cell off is easy to do.
+func (m *mux) startOffPane(idx int, ev mouseEvent) {
+	if idx < 0 {
+		return
+	}
+	press := *m.offPane
+	m.offPane = nil
+	// A program that reads the mouse should not get a press that was never in its pane.
+	if m.panes[idx].wantsMouse(press) {
+		return
+	}
+	m.focus(idx)
+	m.beginSelection(m.panes[idx], press.x, press.y)
+	m.updateSelection(ev.x, ev.y)
+	m.dirty = true
 }
 
 // continueGrab sends a drag or release to the pane that took the press, held inside its edges.
@@ -397,6 +526,7 @@ func (m *mux) continueGrab(ev mouseEvent) {
 		}
 		g.withheld = false
 		g.pane.sendMouse(g.press)
+		g.pane.pauseInput()
 	}
 	at := panePoint(g.pane, ev.x, ev.y)
 	ev.x, ev.y = g.pane.offset+at.x, at.y
@@ -430,6 +560,9 @@ func (m *mux) handleOutput(event paneEvent) {
 	}
 	m.copy(event.pane.clipboard)
 	event.pane.clipboard = ""
+	if event.pane.askedColors {
+		event.pane.askedColors, m.askColors = false, true
+	}
 	m.dirty = true
 }
 
@@ -457,7 +590,15 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		if len(m.panes) == 1 && m.message != "" {
 			m.message, m.dirty = "", true
 		}
-		p.send(data)
+		if bytes.IndexByte(data, '\r') >= 0 && !p.screen.IsAltScreen() {
+			// Enter may start a program that asks for the colors. macOS can change them at any time.
+			m.askColors, m.dirty = true, true
+		}
+		leftHistory := m.showLatest(p)
+		// Esc only leaves the history. Claude Code would stop its work, which nobody wants from that.
+		if !leftHistory || string(data) != "\x1b" {
+			p.send(data)
+		}
 		return
 	}
 	if kind == mouseInput {
@@ -467,7 +608,9 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		return
 	}
 	m.awaiting, m.message, m.dirty = false, "", true
-	m.clearSelection()
+	if kind != scrollUp && kind != scrollDown {
+		m.clearSelection()
+	}
 	switch kind {
 	case commandPrefix:
 		m.awaiting = true
@@ -486,7 +629,13 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		m.adjust(-1)
 	case widenPane:
 		m.adjust(1)
+	case scrollUp:
+		// Keep one row of the old page in sight.
+		p.scrollBy(max(1, p.screen.Height()-1))
+	case scrollDown:
+		p.scrollBy(-max(1, p.screen.Height()-1))
 	case beginPaste:
+		m.showLatest(p)
 		m.pasteTarget, m.pasteWrapped = p, p.bracketed
 		if m.pasteWrapped {
 			p.send([]byte(pasteStart))
@@ -501,6 +650,14 @@ func (m *mux) handleInput(kind inputKind, data []byte) {
 		}
 		m.pasteTarget = nil
 	}
+}
+
+// showLatest leaves the history and goes back to what the pane shows now. Typing and pasting do that.
+// It reports whether the pane showed its history.
+func (m *mux) showLatest(p *pane) bool {
+	moved := p.scrollBy(-p.screen.ScrollOffset())
+	m.dirty = m.dirty || moved
+	return moved
 }
 
 // shutdown cleans up partially started sessions as well as a normal terminal disconnect.

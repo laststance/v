@@ -13,10 +13,16 @@ import (
 )
 
 const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
-const terminalExit = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+const terminalExit = mouseExit + "\x1b[0 q\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
 
 // colorQuery asks the host terminal for its text color (OSC 10) and background color (OSC 11).
 const colorQuery = "\x1b]10;?\a\x1b]11;?\a"
+
+// dragRest is how long the pointer has to rest in an open drag before v copies the highlight.
+const dragRest = 250 * time.Millisecond
+
+// lateColorTimeout bounds how long v waits at its end for a color reply that is still on its way.
+const lateColorTimeout = 500 * time.Millisecond
 
 // colorTimeout bounds how long a host that ignores colorQuery delays the first shells.
 const colorTimeout = 200 * time.Millisecond
@@ -65,11 +71,18 @@ func run() error {
 		return err
 	}
 	defer term.Restore(in, saved)
-	defer fmt.Fprint(os.Stdout, terminalExit)
+	defer func() {
+		exit := terminalExit
+		if m.titleSaved {
+			exit += titleRestore
+		}
+		fmt.Fprint(os.Stdout, exit)
+	}()
 	// v writes every cell itself; keep the host terminal from wrapping a full-width row.
 	if _, err := io.WriteString(os.Stdout, terminalEnter+colorQuery); err != nil {
 		return err
 	}
+	m.colorsDue = 2
 	defer m.shutdown()
 
 	input := make(chan []byte, 4)
@@ -104,7 +117,7 @@ func run() error {
 		replay()
 	}
 
-	var escapeTimeout, frame <-chan time.Time
+	var escapeTimeout, frame, rest <-chan time.Time
 	// A lone Escape gets 50 ms to turn out to be the start of a longer sequence.
 	armEscape := func() {
 		escapeTimeout = nil
@@ -117,6 +130,10 @@ func run() error {
 		// Coalesce output bursts and leave an idle screen untouched for native selection.
 		if m.dirty && frame == nil {
 			frame = time.After(time.Second / 60)
+		}
+		if m.dragMoved {
+			m.dragMoved = false
+			rest = time.After(dragRest)
 		}
 		select {
 		case keyBytes, open := <-input:
@@ -149,8 +166,13 @@ func run() error {
 				return err
 			}
 			m.dirty = false
+			m.followDirectory()
+		case <-rest:
+			rest = nil
+			m.copyRestingDrag()
 		}
 	}
+	m.lateColors(input, &decoder, time.After(lateColorTimeout))
 	_, err = io.WriteString(os.Stdout, m.hostSignals())
 	return err
 }

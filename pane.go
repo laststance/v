@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -13,8 +14,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/cvt"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/creack/pty"
@@ -38,10 +41,18 @@ type pane struct {
 	mouseAny    bool
 	mouseSGR    bool
 	focusEvents bool
-	bell        bool   // the program rang the bell; handleOutput passes it on
-	clipboard   string // text the program copied, set by noteClipboard for handleOutput
-	repeated    string // the character a REP sequence repeats, set by noteRepeat for write
-	repeats     int    // how many copies write still has to print
+	bell        bool         // the program rang the bell; handleOutput passes it on
+	clipboard   string       // text the program copied, set by noteClipboard for handleOutput
+	askedColors bool         // the program asked for the host's colors; handleOutput asks the host again
+	title       string       // the window title the program set; draw passes on the focused pane's
+	repeated    string       // the character a REP sequence repeats, set by noteRepeat for finishStep
+	repeats     int          // how many copies finishStep still has to print
+	eraseAll    bool         // the program cleared the screen, set by noteErase for finishStep
+	cutWrap     bool         // the row above no longer goes on in the cursor's row, set by noteErase for finishStep
+	unfinished  []byte       // the start of a UTF-8 character whose other bytes come with the next read
+	sequence    *ansi.Parser // where output stands in an escape sequence, which cvt does not tell; see noteText
+	lastPrinted rune         // the character left of the cursor, or 0 when the cursor may have moved since
+	scrolledOff int          // how many lines have left the top of the screen; see topLine
 	stopped     chan struct{}
 	exited      chan struct{}
 	outputDone  chan struct{}
@@ -49,6 +60,8 @@ type pane struct {
 	wakeWriter  chan struct{}
 	writeMu     sync.Mutex
 	queued      bytes.Buffer
+	pauseAt     int  // how much of queued goes out before the pause that pauseInput asked for
+	pausing     bool // whether writeInput still owes that pause
 }
 
 // paneEvent carries PTY output or a shell exit to the single owner of the layout.
@@ -58,9 +71,20 @@ type paneEvent struct {
 	exited bool
 }
 
-// reflowHistory is how many lines above the screen each pane keeps. Narrowing a pane wraps its text
-// onto more rows and pushes the top ones off; this brings them back when the pane widens again.
-const reflowHistory = 200
+const (
+	// historyLines is how many lines above the screen each pane keeps at least. The wheel and Ctrl+G Up
+	// show them, and they come back when a pane that got smaller grows again.
+	historyLines = 1000
+	// maxRead is the most output that one read hands to write.
+	maxRead = 16 * 1024
+	// historyLimit leaves room for one read full of newlines. At the limit cvt drops an old line for
+	// each new one, so its count would no longer tell write how many lines left the screen.
+	historyLimit = 2*historyLines + maxRead
+)
+
+// latePressPause is how long writeInput waits between a button press that v held back and the motion
+// that follows. Neovim reads both at once otherwise, and starts the drag where the motion ended.
+const latePressPause = 10 * time.Millisecond
 
 // unsupportedModes are the private modes cvt knows but v cannot honor. v sends the mouse in cells,
 // not pixels, and noteRepeat needs the live screen, which synchronized output hides.
@@ -118,15 +142,19 @@ func openPane(shell, directory string, width, height int, events chan<- paneEven
 
 // watchScreen connects the emulator to the pane before the first output. openPane calls it once.
 func (p *pane) watchScreen() {
-	p.screen.SetScrollbackSize(reflowHistory)
+	p.screen.SetScrollbackSize(historyLimit)
 	p.screen.SetCallbacks(cvt.Callbacks{
 		Bell:             func() { p.bell = true },
 		WorkingDirectory: p.noteDirectory,
 		WriteClipboard:   p.noteClipboard,
+		Title:            func(title string) { p.title = title },
 		EnableMode:       func(mode ansi.Mode) { p.noteMode(mode, true) },
 		DisableMode:      func(mode ansi.Mode) { p.noteMode(mode, false) },
 	})
 	p.screen.RegisterCsiHandler('b', p.noteRepeat)
+	p.screen.RegisterCsiHandler('J', p.noteErase)
+	p.screen.RegisterOscHandler(10, p.noteColorQuery)
+	p.screen.RegisterOscHandler(11, p.noteColorQuery)
 	p.hideUnsupported()
 }
 
@@ -201,16 +229,10 @@ func (p *pane) noteClipboard(selection byte, data []byte) {
 	}
 }
 
-// noteRepeat records a REP sequence (CSI Ps b) for write to print. The emulator's own handler
+// noteRepeat records a REP sequence (CSI Ps b) for finishStep to print. The emulator's own handler
 // remembers only one-byte characters, so it would turn "─" plus REP into copies of an older letter.
 func (p *pane) noteRepeat(params ansi.Params) bool {
-	at := p.screen.CursorPosition()
-	x := at.X - 1
-	// A wide character leaves zero-width cells after its first cell.
-	for x > 0 && p.screen.CellAt(x, at.Y) != nil && p.screen.CellAt(x, at.Y).Width == 0 {
-		x--
-	}
-	cell := p.screen.CellAt(x, at.Y)
+	_, cell := p.cellBeforeCursor()
 	if cell == nil {
 		return true
 	}
@@ -220,22 +242,275 @@ func (p *pane) noteRepeat(params ansi.Params) bool {
 	return true
 }
 
-// write feeds shell output to the emulator, printing each REP where it occurs in the stream.
-// handleOutput calls it for every PTY read.
+// noteErase watches for the two erase sequences (ED) that need more than cvt does. finishStep does the
+// rest once the sequence is over.
+func (p *pane) noteErase(params ansi.Params) bool {
+	if p.screen.IsAltScreen() {
+		return false
+	}
+	at := p.screen.CursorPosition()
+	n, _, _ := params.Param(0, 0)
+	switch {
+	case p.eraseAll:
+		// finishStep sent this one.
+	case n == 2, n == 0 && at.X == 0 && at.Y == 0:
+		// cvt would save the screen above the pane first. The cleared text came back from there when the
+		// pane got shorter and then taller.
+		p.eraseAll = true
+		return true
+	case n == 0 && at.X == 0:
+		p.cutWrap = true
+	}
+	return false
+}
+
+// noteColorQuery sees a program ask for the text or background color (OSC 10 and 11). cvt answers with
+// the colors v knows; handleOutput then asks the host, in case the window changed them.
+func (p *pane) noteColorQuery(data []byte) bool {
+	p.askedColors = p.askedColors || bytes.HasSuffix(data, []byte(";?"))
+	return false
+}
+
+// write feeds shell output to the emulator. handleOutput calls it for every PTY read.
+//
+// It goes in steps, because some sequences and characters need work right after them that cvt does not
+// do: see stepLength, joinLast, and finishStep.
 func (p *pane) write(output []byte) {
-	for start, i := 0, 0; i < len(output); i++ {
-		// REP can only end at a 'b' that follows its count or "["; both may be in the previous read.
-		mayEndRepeat := output[i] == 'b' && (i == 0 || output[i-1] == '[' || output[i-1] >= '0' && output[i-1] <= '9')
-		if !mayEndRepeat && i < len(output)-1 {
+	if len(p.unfinished) > 0 {
+		output = append(p.unfinished, output...)
+	}
+	// A read can end in the middle of a character. cvt would print what comes before it too early.
+	whole := len(output) - unfinishedLength(output)
+	p.unfinished = bytes.Clone(output[whole:])
+	output = output[:whole]
+
+	before := p.screen.ScrollbackLen()
+	for len(output) > 0 {
+		n := stepLength(output)
+		step := output[p.joinLast(output[:n]):n]
+		p.screen.Write(step)
+		p.noteText(step)
+		p.finishStep()
+		output = output[n:]
+	}
+	// The count drops when a program clears the history (CSI 3 J). Nothing scrolled off then.
+	p.scrolledOff += max(0, p.screen.ScrollbackLen()-before)
+	if p.screen.ScrollbackLen() >= 2*historyLines {
+		p.screen.SetScrollbackSize(historyLines)
+		p.screen.SetScrollbackSize(historyLimit)
+	}
+}
+
+// noteText follows output through escape sequences to learn which character it printed last. A color
+// change or a window title keeps that character; whatever may move the cursor forgets it. write calls
+// it for every step.
+func (p *pane) noteText(step []byte) {
+	if p.sequence == nil {
+		p.sequence = ansi.NewParser()
+		p.sequence.SetDataSize(1) // only the state matters, not what a sequence holds
+	}
+	for len(step) > 0 {
+		before := p.sequence.State()
+		if r, size := utf8.DecodeRune(step); before == parser.GroundState && r >= ' ' && r != 0x7f && r != utf8.RuneError {
+			p.lastPrinted, step = r, step[size:]
 			continue
 		}
-		p.screen.Write(output[start : i+1])
-		start = i + 1
-		if p.repeats > 0 {
-			p.screen.WriteString(strings.Repeat(p.repeated, p.repeats))
-			p.repeats = 0
+		p.sequence.Advance(step[0])
+		if p.sequence.State() == parser.GroundState {
+			color := step[0] == 'm' && (before == parser.CsiEntryState || before == parser.CsiParamState)
+			titleEnd := before == parser.OscStringState || before == parser.EscapeState && step[0] == '\\'
+			if !color && !titleEnd {
+				p.lastPrinted = 0
+			}
+		}
+		step = step[1:]
+	}
+}
+
+// unfinishedLength counts the bytes at the end of b that start a UTF-8 character without finishing it.
+func unfinishedLength(b []byte) int {
+	for n := 1; n < utf8.UTFMax && n <= len(b); n++ {
+		if tail := b[len(b)-n:]; utf8.RuneStart(tail[0]) {
+			if utf8.FullRune(tail) {
+				return 0
+			}
+			return n
 		}
 	}
+	return 0
+}
+
+// stepLength measures how much of b write can give to cvt at once.
+//
+// A step ends after what may be the end of REP ("b") or ED ("J"), because finishStep has to act before
+// the text that follows. It also ends before a half-width voiced mark (ﾞ or ﾟ): cvt would join the mark
+// to the kana and count one cell, but terminals draw two.
+func stepLength(b []byte) int {
+	for i, c := range b {
+		switch {
+		case c == 'b' || c == 'J':
+			// The parameters or "[" before it may be in the previous read.
+			if i == 0 || b[i-1] == '[' || b[i-1] >= '0' && b[i-1] <= '?' {
+				return i + 1
+			}
+		case i > 0 && isHalfWidthMark(b[i:]):
+			return i
+		}
+	}
+	return len(b)
+}
+
+// isHalfWidthMark reports whether b starts with ﾞ (U+FF9E) or ﾟ (U+FF9F).
+func isHalfWidthMark(b []byte) bool {
+	return bytes.HasPrefix(b, []byte("\uff9e")) || bytes.HasPrefix(b, []byte("\uff9f"))
+}
+
+// joinLast prints the start of a step together with the character before it when both make up one
+// character, such as "か" and a combining dakuten that came with the next read. It returns how many
+// bytes of the step that took. write calls it for every step.
+func (p *pane) joinLast(step []byte) int {
+	// No combining mark comes before U+0300.
+	if step[0] < 0xcc || isHalfWidthMark(step) || p.lastPrinted == 0 {
+		return 0
+	}
+	// The last read may have ended inside a window title, whose text is not for the screen.
+	if p.sequence.State() != parser.GroundState {
+		return 0
+	}
+	x, cell := p.cellBeforeCursor()
+	if cell == nil || !strings.HasSuffix(cell.Content, string(p.lastPrinted)) {
+		return 0
+	}
+	last := cell.Content
+	joined, _ := ansi.FirstGraphemeCluster(last+string(step), ansi.GraphemeWidth)
+	if len(joined) <= len(last) {
+		return 0
+	}
+	// Print over the old cell. The cursor ends up after the character, as if it had come in one piece.
+	fmt.Fprintf(p.screen, "\x1b[%dG%s", x+1, joined)
+	return len(joined) - len(last)
+}
+
+// cellBeforeCursor finds the cell of the character that the program printed last.
+func (p *pane) cellBeforeCursor() (int, *uv.Cell) {
+	at := p.screen.CursorPosition()
+	start := func(x int) (int, *uv.Cell) {
+		// A wide character leaves zero-width cells after its first cell.
+		for x > 0 && p.screen.CellAt(x, at.Y) != nil && p.screen.CellAt(x, at.Y).Width == 0 {
+			x--
+		}
+		return x, p.screen.CellAt(x, at.Y)
+	}
+	// After a character at the right edge the cursor stays on it until the next one wraps.
+	if x, cell := start(at.X); p.lastPrinted != 0 && cell != nil && x+cell.Width >= p.screen.Width() && strings.HasSuffix(cell.Content, string(p.lastPrinted)) {
+		return x, cell
+	}
+	return start(at.X - 1)
+}
+
+// finishStep does what noteRepeat and noteErase asked for. write calls it after every step.
+func (p *pane) finishStep() {
+	if p.repeats > 0 {
+		p.screen.WriteString(strings.Repeat(p.repeated, p.repeats))
+		p.repeats = 0
+	}
+	if p.eraseAll {
+		// Erase above and below the cursor, which saves nothing. The last sequence then finds an empty
+		// screen, and only tells cvt that the text above the pane does not go on in it.
+		p.screen.WriteString("\x1b[1J\x1b[J\x1b[2J")
+		p.eraseAll = false
+	}
+	if p.cutWrap {
+		p.cutWrap = false
+		p.endRowAbove()
+	}
+}
+
+// endRowAbove makes cvt forget that the row above the cursor goes on in the cursor's row.
+//
+// zsh draws its prompt again by erasing from the start of a row. The row above still counted as the
+// first half of that prompt, so widening the pane joined the two, and zsh then erased a line of output.
+// Erasing the last cell of a row is the only thing that resets this in cvt, so put the cell back after.
+func (p *pane) endRowAbove() {
+	at := p.screen.CursorPosition()
+	last := p.screen.Width() - 1
+	x := last
+	if cell := p.screen.CellAt(x, at.Y-1); x > 0 && cell != nil && cell.Width == 0 {
+		x-- // the second half of a wide character
+	}
+	cell := p.screen.CellAt(x, at.Y-1)
+	if cell == nil {
+		return
+	}
+	kept := *cell
+	fmt.Fprintf(p.screen, "\x1b[%d;%dH\x1b[X\x1b[%d;1H", at.Y, last+1, at.Y+1)
+	p.screen.SetCell(x, at.Y-1, &kept)
+}
+
+// topLine is the number of the line in the pane's first row, counting every line since the shell
+// started. Unlike a row, the number stays with its text when the pane scrolls.
+func (p *pane) topLine() int { return p.scrolledOff - p.screen.ScrollOffset() }
+
+// cellOn returns the cell at column x of a line that topLine counts, or nil when there is none.
+func (p *pane) cellOn(x, line int) *uv.Cell {
+	row := line - p.scrolledOff
+	if row < 0 {
+		return p.screen.ScrollbackCellAt(x, p.screen.ScrollbackLen()+row)
+	}
+	return p.screen.CellAt(x, row)
+}
+
+// scrollBy moves the view lines up into the history, or down when negative, and reports whether it
+// moved. The wheel and Ctrl+G Up and Down end here.
+func (p *pane) scrollBy(lines int) bool {
+	before := p.screen.ScrollOffset()
+	p.screen.SetScrollOffset(before + lines)
+	return p.screen.ScrollOffset() != before
+}
+
+// foregroundGroup returns the process group that the pane's keys go to, or 0 when there is none.
+// close and workingDirectory call it.
+func (p *pane) foregroundGroup() int {
+	group := 0
+	// File.Fd could make the PTY blocking again, and then close would wait for the next output.
+	if conn, err := p.master.SyscallConn(); err == nil {
+		conn.Control(func(fd uintptr) {
+			if id, err := unix.IoctlGetInt(int(fd), unix.TIOCGPGRP); err == nil && id > 1 {
+				group = id
+			}
+		})
+	}
+	return group
+}
+
+// workingDirectory returns where the program in front runs, for a new pane and for followDirectory.
+func (p *pane) workingDirectory() string {
+	current := ""
+	if group := p.foregroundGroup(); group > 0 {
+		current = processDirectory(group)
+	}
+	if current == "" {
+		// The first program of a pipeline may be gone, or belong to another user.
+		current = processDirectory(p.cmd.Process.Pid)
+	}
+	// Prefer the shell's own name for the same directory, because it keeps symlinks such as /tmp.
+	if current != "" && !sameDirectory(current, p.directory) {
+		p.directory = current
+	}
+	return p.directory
+}
+
+// sameDirectory reports whether two paths lead to one directory.
+func sameDirectory(a, b string) bool {
+	if a == b {
+		return true
+	}
+	first, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	second, err := os.Stat(b)
+	return err == nil && os.SameFile(first, second)
 }
 
 // noteDirectory follows local OSC 7 shell notifications for subsequent splits.
@@ -270,6 +545,19 @@ func (p *pane) noteMode(mode ansi.Mode, enabled bool) {
 	case ansi.ModeFocusEvent:
 		p.focusEvents = enabled
 	}
+}
+
+// cursorShape returns the DECSCUSR number of the cursor the program asked for, or 0 for the host's own.
+func (p *pane) cursorShape() int {
+	style, blink := p.screen.CursorStyle()
+	switch {
+	case style == cvt.CursorBlock && blink:
+		// This is also what cvt has when no program asked, and after a program resets the shape.
+		return 0
+	case blink:
+		return 2*int(style) + 1
+	}
+	return 2*int(style) + 2
 }
 
 // capturesMouse reports whether the child program has asked for any mouse events.
@@ -319,33 +607,41 @@ func (p *pane) sendMouse(ev mouseEvent) {
 	p.send([]byte{'\x1b', '[', 'M', b + 32, byte(localX) + 33, byte(localY) + 33})
 }
 
+// wheelLines is how far one wheel tick moves the view of a shell pane.
+const wheelLines = 3
+
 // sendWheel forwards a wheel tick to an app that reads the mouse. For a full-screen app that does
-// not, it sends an arrow key, as Terminal.app does when no program captures the mouse.
-func (p *pane) sendWheel(ev mouseEvent) {
-	if p.capturesMouse() || !p.screen.IsAltScreen() {
+// not, it sends an arrow key, as Terminal.app does when no program captures the mouse. Anywhere else it
+// moves the view through the pane's history, and reports whether that changed the screen.
+func (p *pane) sendWheel(ev mouseEvent) (moved bool) {
+	if p.capturesMouse() {
 		p.sendMouse(ev)
-		return
+		return false
 	}
-	arrow := byte('A')
+	arrow, lines := byte('A'), wheelLines
 	switch ev.button & (mouseWheelBit | mouseButtonMask) {
 	case mouseWheelBit:
 	case mouseWheelBit | 1:
-		arrow = 'B'
+		arrow, lines = 'B', -wheelLines
 	default: // horizontal wheel
-		return
+		return false
+	}
+	if !p.screen.IsAltScreen() {
+		return p.scrollBy(lines)
 	}
 	introducer := byte('[')
 	if p.cursorKeys {
 		introducer = 'O'
 	}
 	p.send([]byte{'\x1b', introducer, arrow})
+	return false
 }
 
 // readOutput sends independent PTY reads to the compositor in arrival order.
 func (p *pane) readOutput(events chan<- paneEvent) {
 	defer close(p.outputDone)
 	for {
-		buf := make([]byte, 16*1024)
+		buf := make([]byte, maxRead)
 		n, err := p.master.Read(buf)
 		if n > 0 {
 			select {
@@ -386,6 +682,14 @@ func (p *pane) send(data []byte) {
 	}
 }
 
+// pauseInput makes writeInput wait for latePressPause before it writes what send queues from now on.
+// continueGrab calls it after a press that it held back.
+func (p *pane) pauseInput() {
+	p.writeMu.Lock()
+	p.pauseAt, p.pausing = p.queued.Len(), true
+	p.writeMu.Unlock()
+}
+
 // writeInput is the sole writer to the PTY, preserving key, paste, and reply order.
 func (p *pane) writeInput() {
 	for {
@@ -394,9 +698,15 @@ func (p *pane) writeInput() {
 			return
 		case <-p.wakeWriter:
 			p.writeMu.Lock()
-			pending := p.queued
-			p.queued = bytes.Buffer{}
+			pending, pauseAt, pausing := p.queued, p.pauseAt, p.pausing
+			p.queued, p.pausing = bytes.Buffer{}, false
 			p.writeMu.Unlock()
+			if pausing {
+				if _, err := p.master.Write(pending.Next(pauseAt)); err != nil {
+					return
+				}
+				time.Sleep(latePressPause)
+			}
 			if _, err := pending.WriteTo(p.master); err != nil {
 				return
 			}
@@ -407,7 +717,7 @@ func (p *pane) writeInput() {
 // close hangs up this pane's foreground job and shell, then releases its descriptors.
 func (p *pane) close() {
 	close(p.stopped)
-	if group, err := unix.IoctlGetInt(int(p.master.Fd()), unix.TIOCGPGRP); err == nil && group > 1 {
+	if group := p.foregroundGroup(); group > 0 {
 		unix.Kill(-group, syscall.SIGHUP)
 	}
 	p.cmd.Process.Signal(syscall.SIGHUP)
@@ -432,6 +742,9 @@ func (p *pane) resize(width, height int) error {
 	if err := pty.Setsize(p.master, windowSize(width, height)); err != nil && !errors.Is(err, syscall.EIO) {
 		return err
 	}
+	before := p.screen.ScrollbackLen()
 	p.screen.Resize(width, height)
+	// Rows that moved between the screen and the history keep their line number.
+	p.scrolledOff += p.screen.ScrollbackLen() - before
 	return nil
 }

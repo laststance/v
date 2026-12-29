@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Turn the wheel over a shell pane, or press Ctrl+G then the Up arrow, to read output that scrolled off. Each pane keeps at least its last 1,000 rows. Typing or Esc goes back to the prompt.
+- Programs that follow the mouse pointer, such as Warp Agent CLI, Claude Code, and Emacs menus, light up and pick the row under it.
+- The window title and the cursor shape follow the program in the focused pane. In herdr, `HERDR_AGENT=claude v` shows when Claude Code works.
+- A new herdr tab opens in the directory of the focused pane.
+
+### Changed
+
+- A line that wraps over several rows copies as one line, so long URLs and commands paste whole. Empty rows below the text are no longer copied.
+- `clear` and Ctrl+L remove the text for good. It no longer comes back when the pane gets shorter and then taller.
+
+### Fixed
+
+- Dragging copies the text even when Terminal.app loses the button release, also inside herdr. In a test in Terminal.app with a busy screen, 4 of 60 drags copied nothing before, and 0 of 120 do now.
+- A drag stays on its text while the pane scrolls, for example while Claude Code writes, and goes on when another pane closes.
+- A drag that starts on the divider, one cell left of the text, selects from the start of the line.
+- Dragging in an unfocused Neovim pane selects from the cell where the button went down.
+- Combining marks, joined emoji, and half-width kana such as `ｶﾞ` stay whole on screen and in copies.
+- After Ctrl+G, a key that `v` does not use no longer types stray characters into the program.
+- The last line of output no longer disappears when a narrow pane gets wide again.
+- Ctrl+G then `s` opens the new shell in the current directory with zsh too, and also when that directory was deleted.
+- A program that starts after the window changed its colors, such as Neovim, picks the right light or dark theme.
+- Rows no longer go blank for a moment while htop or btop redraws.
+- The key names after Ctrl+G and messages such as `No room to split` can be read on a light background.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
