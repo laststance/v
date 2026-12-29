@@ -147,6 +147,19 @@ func (m *mux) focusedState() string {
 	return state
 }
 
+// exitSequence gives the host terminal back as it was. run prints it on every way out.
+func (m *mux) exitSequence() string {
+	exit := terminalExit
+	// A shell may set its cursor shape only once, when it starts, so leave it alone if v never changed it.
+	if m.cursorShape != 0 {
+		exit += ansi.SetCursorStyle(0)
+	}
+	if m.titleSaved {
+		exit += titleRestore
+	}
+	return exit
+}
+
 // historyMark says how far up a pane's view is, as "[rows up/rows kept]". It is empty when the pane
 // shows its latest output, or is too narrow.
 func historyMark(p *pane) string {

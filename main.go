@@ -13,7 +13,7 @@ import (
 )
 
 const terminalEnter = "\x1b[?1049h\x1b[?2004h\x1b[?1004h\x1b[0m\x1b[?7s\x1b[?7l\x1b[2J"
-const terminalExit = mouseExit + "\x1b[0 q\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
+const terminalExit = mouseExit + "\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?7r\x1b[?1049l"
 
 // colorQuery asks the host terminal for its text color (OSC 10) and background color (OSC 11).
 const colorQuery = "\x1b]10;?\a\x1b]11;?\a"
@@ -71,13 +71,7 @@ func run() error {
 		return err
 	}
 	defer term.Restore(in, saved)
-	defer func() {
-		exit := terminalExit
-		if m.titleSaved {
-			exit += titleRestore
-		}
-		fmt.Fprint(os.Stdout, exit)
-	}()
+	defer func() { fmt.Fprint(os.Stdout, m.exitSequence()) }()
 	// v writes every cell itself; keep the host terminal from wrapping a full-width row.
 	if _, err := io.WriteString(os.Stdout, terminalEnter+colorQuery); err != nil {
 		return err

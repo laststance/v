@@ -47,12 +47,14 @@ type pane struct {
 	title       string       // the window title the program set; draw passes on the focused pane's
 	repeated    string       // the character a REP sequence repeats, set by noteRepeat for finishStep
 	repeats     int          // how many copies finishStep still has to print
-	eraseAll    bool         // the program cleared the screen, set by noteErase for finishStep
+	eraseAll    bool         // the program erased the whole screen, set by noteErase for finishStep
+	cleared     bool         // it did so with CSI 2 J, so older text must not come back
 	cutWrap     bool         // the row above no longer goes on in the cursor's row, set by noteErase for finishStep
 	unfinished  []byte       // the start of a UTF-8 character whose other bytes come with the next read
 	sequence    *ansi.Parser // where output stands in an escape sequence, which cvt does not tell; see noteText
 	lastPrinted rune         // the character left of the cursor, or 0 when the cursor may have moved since
 	scrolledOff int          // how many lines have left the top of the screen; see topLine
+	clearedAt   int          // the first line after the program cleared the screen, 0 when nothing is above it; see hideCleared
 	stopped     chan struct{}
 	exited      chan struct{}
 	outputDone  chan struct{}
@@ -256,7 +258,9 @@ func (p *pane) noteErase(params ansi.Params) bool {
 	case n == 2, n == 0 && at.X == 0 && at.Y == 0:
 		// cvt would save the screen above the pane first. The cleared text came back from there when the
 		// pane got shorter and then taller.
-		p.eraseAll = true
+		// A shell in a short pane also erases from the first row, to draw its prompt again. The output
+		// above that is not cleared.
+		p.eraseAll, p.cleared = true, n == 2
 		return true
 	case n == 0 && at.X == 0:
 		p.cutWrap = true
@@ -284,17 +288,17 @@ func (p *pane) write(output []byte) {
 	p.unfinished = bytes.Clone(output[whole:])
 	output = output[:whole]
 
-	before := p.screen.ScrollbackLen()
 	for len(output) > 0 {
 		n := stepLength(output)
+		before := p.screen.ScrollbackLen()
 		step := output[p.joinLast(output[:n]):n]
 		p.screen.Write(step)
 		p.noteText(step)
+		// The count drops when a program clears the history (CSI 3 J). Nothing scrolled off then.
+		p.scrolledOff += max(0, p.screen.ScrollbackLen()-before)
 		p.finishStep()
 		output = output[n:]
 	}
-	// The count drops when a program clears the history (CSI 3 J). Nothing scrolled off then.
-	p.scrolledOff += max(0, p.screen.ScrollbackLen()-before)
 	if p.screen.ScrollbackLen() >= 2*historyLines {
 		p.screen.SetScrollbackSize(historyLines)
 		p.screen.SetScrollbackSize(historyLimit)
@@ -411,7 +415,9 @@ func (p *pane) cellBeforeCursor() (int, *uv.Cell) {
 // finishStep does what noteRepeat and noteErase asked for. write calls it after every step.
 func (p *pane) finishStep() {
 	if p.repeats > 0 {
+		before := p.screen.ScrollbackLen()
 		p.screen.WriteString(strings.Repeat(p.repeated, p.repeats))
+		p.scrolledOff += p.screen.ScrollbackLen() - before
 		p.repeats = 0
 	}
 	if p.eraseAll {
@@ -419,11 +425,32 @@ func (p *pane) finishStep() {
 		// screen, and only tells cvt that the text above the pane does not go on in it.
 		p.screen.WriteString("\x1b[1J\x1b[J\x1b[2J")
 		p.eraseAll = false
+		if p.cleared {
+			p.clearedAt = p.scrolledOff
+		}
 	}
 	if p.cutWrap {
 		p.cutWrap = false
 		p.endRowAbove()
 	}
+	p.hideCleared()
+}
+
+// hideCleared keeps the text from before a clear off the screen. cvt fills a pane that grows from its
+// history, and nothing there marks the clear, so scroll what is older off again.
+//
+// finishStep and resizeScreen call it. It waits for a later step while a program is in the middle of a
+// sequence or on the alternate screen, and while the cursor is in the last column: there it may wait to
+// wrap, and moving it would make the next character overwrite the last one.
+func (p *pane) hideCleared() {
+	rows := p.clearedAt - p.scrolledOff
+	if rows <= 0 || p.screen.IsAltScreen() || p.sequence.State() != parser.GroundState || p.screen.CursorPosition().X == p.screen.Width()-1 {
+		return
+	}
+	before := p.screen.ScrollbackLen()
+	// The cursor goes up with its text.
+	fmt.Fprintf(p.screen, "\x1b[%dS\x1b[%dA", rows, rows)
+	p.scrolledOff += p.screen.ScrollbackLen() - before
 }
 
 // endRowAbove makes cvt forget that the row above the cursor goes on in the cursor's row.
@@ -742,9 +769,92 @@ func (p *pane) resize(width, height int) error {
 	if err := pty.Setsize(p.master, windowSize(width, height)); err != nil && !errors.Is(err, syscall.EIO) {
 		return err
 	}
-	before := p.screen.ScrollbackLen()
+	p.resizeScreen(width, height)
+	return nil
+}
+
+// resizeScreen gives the emulator its new size. The rows a person reads in the history stay in view, and
+// what a program cleared stays away. resize calls it.
+func (p *pane) resizeScreen(width, height int) {
+	var view, cleared textPlace
+	offset := p.screen.ScrollOffset()
+	if offset > 0 {
+		view = p.placeOf(-offset)
+	}
+	if row := p.clearedAt - p.scrolledOff; row <= -p.screen.ScrollbackLen() {
+		p.clearedAt = 0 // nothing older is left that could come back
+	} else {
+		cleared = p.placeOf(row)
+	}
+	before, sameWidth := p.screen.ScrollbackLen(), width == p.screen.Width()
 	p.screen.Resize(width, height)
 	// Rows that moved between the screen and the history keep their line number.
 	p.scrolledOff += p.screen.ScrollbackLen() - before
-	return nil
+	switch {
+	case p.clearedAt == 0:
+	case !p.screen.IsAltScreen():
+		p.clearedAt = p.scrolledOff + p.rowOf(cleared)
+		p.hideCleared()
+	case !sameWidth:
+		// The lines wrapped again out of sight, so their numbers mean nothing now.
+		p.clearedAt = 0
+	}
+	if offset > 0 {
+		p.screen.SetScrollOffset(-p.rowOf(view))
+	}
+}
+
+// textPlace is a place in the text that a new width does not change. It counts from the cursor, because
+// cvt keeps the cursor on its character when it wraps the text again.
+type textPlace struct {
+	ends  int // how many lines end between the place and the cursor
+	cells int // how far into its line the place is
+}
+
+// placeOf returns the place where a row starts. Rows above the screen are negative. resizeScreen calls it
+// before a size change, and rowOf after it.
+func (p *pane) placeOf(row int) textPlace {
+	var place textPlace
+	for y := row; y < p.screen.CursorPosition().Y; y++ {
+		if p.endsLine(y) {
+			place.ends++
+		}
+	}
+	for y := row - 1; y >= -p.screen.ScrollbackLen() && !p.endsLine(y); y-- {
+		place.cells += p.rowCells(y)
+	}
+	return place
+}
+
+// rowOf returns the row that shows a place, or the oldest row when the history no longer has it.
+func (p *pane) rowOf(place textPlace) int {
+	row := p.screen.CursorPosition().Y
+	for ; row > -p.screen.ScrollbackLen(); row-- {
+		if p.endsLine(row - 1) {
+			if place.ends == 0 {
+				break // the first row of the line
+			}
+			place.ends--
+		}
+	}
+	for ; place.cells >= p.rowCells(row) && !p.endsLine(row); row++ {
+		place.cells -= p.rowCells(row)
+	}
+	return row
+}
+
+// endsLine reports whether a line of text ends with a row, so that it does not wrap into the next one.
+func (p *pane) endsLine(row int) bool {
+	return strings.Contains(p.screen.Text(uv.Pos(p.screen.Width()-1, row), uv.Pos(0, row+1)), "\n")
+}
+
+// rowCells is how many cells of text a row that wraps holds. A wide character that did not fit leaves the
+// last cell empty.
+func (p *pane) rowCells(row int) int {
+	width := p.screen.Width()
+	last, next := p.cellOn(width-1, p.scrolledOff+row), p.cellOn(0, p.scrolledOff+row+1)
+	if next != nil && next.Width > 1 && (last == nil || last.Content == " ") {
+		return width - 1
+	}
+	return width
 }

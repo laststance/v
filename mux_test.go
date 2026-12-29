@@ -2309,3 +2309,209 @@ func TestControlsAreReadableOnLightAndDarkBackgrounds(t *testing.T) {
 		t.Errorf("message %q has the color %v, want the terminal's own text color", message, fg)
 	}
 }
+
+// paneRows returns what a pane shows, from its history or its live screen, without padding.
+func paneRows(p *pane) []string {
+	rows := strings.Split(ansi.Strip(renderPane(p, nil)), "\n")
+	for i, row := range rows {
+		rows[i] = strings.TrimRight(row, " ")
+	}
+	return rows
+}
+
+func TestHistoryViewStaysOnItsRowWhenThePaneChangesSize(t *testing.T) {
+	cases := []struct {
+		name          string
+		line          string // printed 40 times after its number
+		width, height int
+	}{
+		{name: "taller", line: "short", width: 20, height: 9},
+		{name: "shorter", line: "short", width: 20, height: 3},
+		{name: "wider, so that wrapped lines join", line: "a line that wraps in twenty cells", width: 60, height: 6},
+		{name: "narrower, so that lines wrap", line: "a line that wraps", width: 11, height: 6},
+		{name: "wider, with rows that a wide character did not fit", line: "a日本語日本語日本語日本語日本語", width: 60, height: 6},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: the view starts at line 20.
+			p := newProgramPane(t, 20, 6, 0)
+			for i := range 40 {
+				p.write([]byte(fmt.Sprintf("%02d %s\r\n", i, tc.line)))
+			}
+			for !strings.HasPrefix(paneRows(p)[0], "20 ") {
+				if !p.scrollBy(1) {
+					t.Fatal("line 20 is not in the history")
+				}
+			}
+
+			// Act
+			p.resizeScreen(tc.width, tc.height)
+
+			// Assert
+			if got := paneRows(p)[0]; !strings.HasPrefix(got, "20 ") {
+				t.Errorf("first row is %q, want line 20", got)
+			}
+
+			// Act
+			p.resizeScreen(20, 6)
+
+			// Assert
+			if got := paneRows(p)[0]; !strings.HasPrefix(got, "20 ") {
+				t.Errorf("first row is %q after going back, want line 20", got)
+			}
+		})
+	}
+}
+
+func TestHistoryViewStaysInTheMiddleOfAWrappedLine(t *testing.T) {
+	for _, size := range [][2]int{{21, 9}, {21, 3}, {60, 6}, {11, 6}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			// Arrange: one line of 260 different wide characters. Each row holds ten and leaves a cell empty.
+			p := newProgramPane(t, 21, 6, 0)
+			line := []rune{}
+			for i := range 260 {
+				line = append(line, rune(0x4e00+i))
+			}
+			p.write([]byte(string(line) + "\r\n" + strings.Repeat("later output\r\n", 40)))
+			for !strings.HasPrefix(paneRows(p)[0], string(line[200])) {
+				if !p.scrollBy(1) {
+					t.Fatal("the character is not in the history")
+				}
+			}
+
+			// Act
+			p.resizeScreen(size[0], size[1])
+
+			// Assert
+			if got := paneRows(p)[0]; !strings.ContainsRune(got, line[200]) {
+				t.Errorf("first row is %q, want the row with %q", got, line[200])
+			}
+		})
+	}
+}
+
+func TestTextAboveAClearedScreenStaysAwayWhenThePaneGrows(t *testing.T) {
+	cases := []struct {
+		name  string
+		old   string // printed 40 times before the clear
+		sizes [][2]int
+	}{
+		{name: "shorter, then taller", old: "OLD", sizes: [][2]int{{30, 4}, {30, 12}}},
+		{name: "much taller", old: "OLD", sizes: [][2]int{{30, 30}}},
+		{name: "narrow, then wide", old: "OLD", sizes: [][2]int{{8, 12}, {60, 12}}},
+		{name: "narrow and shorter, then wide and taller", old: "OLD", sizes: [][2]int{{8, 4}, {60, 24}}},
+		{name: "wider, with old lines that wrapped", old: "OLD text that takes two rows in thirty cells", sizes: [][2]int{{60, 24}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: old lines scrolled off, then Ctrl+L, then enough output to fill the pane.
+			p := newProgramPane(t, 30, 12, 0)
+			for i := range 40 {
+				p.write([]byte(fmt.Sprintf("%d %s\r\n", i, tc.old)))
+			}
+			output := "\x1b[H\x1b[2J"
+			want := []string{}
+			for i := range 11 {
+				line := fmt.Sprintf("new line %d", i)
+				output, want = output+line+"\r\n", append(want, line)
+			}
+			p.write([]byte(output + "$ "))
+
+			// Act
+			for _, size := range tc.sizes {
+				p.resizeScreen(size[0], size[1])
+			}
+			p.write([]byte("typed"))
+
+			// Assert: the new output is whole, nothing old is above it, and typing goes to the prompt.
+			got := paneRows(p)
+			for len(got) > 0 && got[len(got)-1] == "" {
+				got = got[:len(got)-1]
+			}
+			if want = append(want, "$ typed"); !slices.Equal(got, want) {
+				t.Errorf("pane shows %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestOutputComesBackAfterAShellDrewItsPromptInAShortPane(t *testing.T) {
+	// Arrange: the pane has room only for a prompt of two lines.
+	p := newProgramPane(t, 30, 6, 0)
+	p.write([]byte("1\r\n2\r\n3\r\n4\r\n~/project\r\n$ "))
+	p.resizeScreen(30, 2)
+
+	// Act: zsh goes to the first line of its prompt, erases from there, and prints it again.
+	p.write([]byte("\r\x1b[A\x1b[J~/project\r\n$ "))
+	p.resizeScreen(30, 6)
+
+	// Assert
+	if got, want := paneRows(p), []string{"1", "2", "3", "4", "~/project", "$"}; !slices.Equal(got, want) {
+		t.Errorf("pane shows %q, want %q", got, want)
+	}
+}
+
+func TestResizeInTheMiddleOfASequenceDoesNotBreakIt(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, title string }{
+		{name: "color", first: "\x1b[3", second: "1mred"},
+		{name: "window title", first: "\x1b]0;half", second: " title\ared", title: "half title"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange: growing this pane brings old lines back, which v has to scroll off again.
+			p := newProgramPane(t, 30, 6, 0)
+			p.write([]byte(strings.Repeat("OLD\r\n", 20) + "\x1b[H\x1b[2J1\r\n2\r\n3\r\n4\r\n5\r\n" + tc.first))
+
+			// Act
+			p.resizeScreen(30, 10)
+			p.write([]byte(tc.second))
+
+			// Assert
+			want := []string{"1", "2", "3", "4", "5", "red", "", "", "", ""}
+			if got := paneRows(p); !slices.Equal(got, want) {
+				t.Errorf("pane shows %q, want %q", got, want)
+			}
+			if p.title != tc.title {
+				t.Errorf("title is %q, want %q", p.title, tc.title)
+			}
+		})
+	}
+}
+
+func TestResizeKeepsTheLastCharacterOfAFullRow(t *testing.T) {
+	// Arrange: the last row is full, so the cursor waits on its last character.
+	p := newProgramPane(t, 10, 4, 0)
+	p.write([]byte(strings.Repeat("OLD\r\n", 20) + "\x1b[H\x1b[2J1\r\n2\r\n3\r\nabcdefghij"))
+
+	// Act
+	p.resizeScreen(10, 8)
+	p.write([]byte("K"))
+
+	// Assert
+	if got, want := paneRows(p)[:5], []string{"1", "2", "3", "abcdefghij", "K"}; !slices.Equal(got, want) {
+		t.Errorf("pane shows %q, want %q", got, want)
+	}
+}
+
+func TestShellKeepsItsCursorShapeWhenVLeftNone(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		shape int
+		want  bool
+	}{
+		{name: "no program asked for a shape", shape: 0, want: false},
+		{name: "a program left a bar", shape: 6, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			m := &mux{cursorShape: tc.shape}
+
+			// Act
+			reset := strings.Contains(m.exitSequence(), "\x1b[0 q")
+
+			// Assert
+			if reset != tc.want {
+				t.Errorf("v resets the cursor shape at its end: %v, want %v", reset, tc.want)
+			}
+		})
+	}
+}
