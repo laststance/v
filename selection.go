@@ -188,6 +188,11 @@ func (m *mux) finishLostDrag() {
 		return
 	}
 	m.copy(m.selection.text)
+	// Do not leave a highlight on text that is not what was copied.
+	start, end := m.selection.ordered()
+	if selectionText(m.selection.pane, start, end) != m.selection.text {
+		m.clearSelection()
+	}
 }
 
 // copy puts text on the system clipboard, and on the host terminal's with the next frame (OSC 52).

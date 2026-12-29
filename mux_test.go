@@ -1366,26 +1366,28 @@ func TestLateColorReplyReachesProgramsAlreadyRunning(t *testing.T) {
 func TestDragWithoutAButtonReleaseIsCopiedByTheNextInput(t *testing.T) {
 	cases := []struct {
 		name            string
+		redraw          string
 		next            string
 		wantShell       string
 		wantHighlighted bool
 	}{
-		{name: "a key", next: "x", wantShell: "x"},
-		{name: "Ctrl+G", next: "\a"},
-		{name: "a click", next: "\x1b[<0;10;2M\x1b[<0;10;2m"},
-		{name: "a click with the right button", next: "\x1b[<2;10;2M", wantHighlighted: true},
-		{name: "switching to another app", next: "\x1b[O", wantHighlighted: true},
+		{name: "a key", redraw: "\x1b[1;1Hdone", next: "x", wantShell: "x"},
+		{name: "Ctrl+G", redraw: "\x1b[1;1Hdone", next: "\a"},
+		{name: "a click", redraw: "\x1b[1;1Hdone", next: "\x1b[<0;10;2M\x1b[<0;10;2m"},
+		{name: "a right click, with the text still there", redraw: "\x1b[3;1Hbusy", next: "\x1b[<2;10;2M", wantHighlighted: true},
+		{name: "another app, with the text still there", redraw: "\x1b[3;1Hbusy", next: "\x1b[O", wantHighlighted: true},
+		{name: "another app, with other text in its place", redraw: "\x1b[1;1Hdone", next: "\x1b[O"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Arrange: drag over "copy"; the release never comes and the program redraws the row.
+			// Arrange: drag over "copy"; the release never comes and the program draws again.
 			left, right := newProgramPane(t, 20, 3, 0), newProgramPane(t, 20, 3, 21)
 			var copies []string
 			m := &mux{columns: 41, rows: 4, active: 0, panes: []*pane{left, right}, copyToClipboard: func(text string) { copies = append(copies, text) }}
 			m.handleOutput(paneEvent{pane: left, output: []byte("copy-target")})
 			var keys inputDecoder
 			keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;4;1M"), false, m.handleInput)
-			m.handleOutput(paneEvent{pane: left, output: []byte("\x1b[1;1Hdone-target")})
+			m.handleOutput(paneEvent{pane: left, output: []byte(tc.redraw)})
 
 			if err := m.draw(io.Discard); err != nil {
 				t.Fatal(err)
