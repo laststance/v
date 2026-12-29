@@ -2,7 +2,7 @@
   <img src=".github/assets/v.jpg" alt="v logo" width="400">
 </p>
 
-<h1 align="center">V for Terminal.app</h1>
+<h1 align="center">for Terminal.app</h1>
 
 **Terminal.app cannot open two shells side by side in one tab. `v` can.** Terminal.app's own **Split Pane** (⌘D) only shows the same session twice, one above the other.
 
