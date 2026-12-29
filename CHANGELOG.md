@@ -4,7 +4,7 @@
 
 ### Added
 
-- Turn the wheel over a shell pane, or press Ctrl+G then the Up arrow, to read output that scrolled off. Each pane keeps at least its last 1,000 rows. Typing or Esc goes back to the prompt.
+- Turn the wheel over a shell pane, or press Ctrl+G then the Up arrow, to read output that scrolled off. Each pane keeps at least its last 1,000 rows, and the view stays on its rows when the pane changes size. Typing or Esc goes back to the prompt.
 - Programs that follow the mouse pointer, such as Warp Agent CLI, Claude Code, and Emacs menus, light up and pick the row under it.
 - The window title and the cursor shape follow the program in the focused pane. In herdr, `HERDR_AGENT=claude v` shows when Claude Code works.
 - A new herdr tab opens in the directory of the focused pane.
@@ -12,7 +12,8 @@
 ### Changed
 
 - A line that wraps over several rows copies as one line, so long URLs and commands paste whole. Empty rows below the text are no longer copied.
-- `clear` and Ctrl+L remove the text for good. It no longer comes back when the pane gets shorter and then taller.
+- `clear` and Ctrl+L remove the text for good. When the pane gets taller again, neither that text nor what scrolled off before it comes back onto the screen.
+- Holding the pointer still during a drag copies what is highlighted so far.
 
 ### Fixed
 

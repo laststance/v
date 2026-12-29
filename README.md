@@ -41,9 +41,9 @@ While the terminal is split, click any pane to focus it, or press **Ctrl+G**, re
 
 Typing `exit` in a shell also closes its pane. Other panes keep running.
 
-In Terminal.app, use **⌘V** to paste into the focused shell. While split, click any pane to focus it; drag across text to select it, and releasing the mouse copies the selection automatically. A line that wraps over several rows copies as one line. Hold **Fn** while dragging only when you want Terminal.app's native selection instead (**Fn+Option** for a rectangular selection, then **⌘C**). When one pane remains, mouse reporting turns off so normal dragging selects text, unless the program in it asks for the mouse.
+In Terminal.app, use **⌘V** to paste into the focused shell. While split, click any pane to focus it; drag across text to select it, and releasing the mouse copies the selection automatically. Holding the pointer still during a drag already copies what is highlighted so far. A line that wraps over several rows copies as one line. Hold **Fn** while dragging only when you want Terminal.app's native selection instead (**Fn+Option** for a rectangular selection, then **⌘C**). When one pane remains, mouse reporting turns off so normal dragging selects text, unless the program in it asks for the mouse.
 
-While split, turn the wheel over a shell to read output that scrolled off. A mark such as `[36/92]` in the pane's top-right corner shows how many rows up you are, and how many the pane keeps. It keeps at least the last 1,000. Typing, or pressing **Esc**, goes back to the prompt. With one pane left, use **Ctrl+G**, then the Up arrow. Text that you clear with `clear` or Ctrl+L is not kept.
+While split, turn the wheel over a shell to read output that scrolled off. A mark such as `[36/92]` in the pane's top-right corner shows how many rows up you are, and how many the pane keeps. It keeps at least the last 1,000. Typing, or pressing **Esc**, goes back to the prompt. With one pane left, use **Ctrl+G**, then the Up arrow. A screen that you clear with `clear` or Ctrl+L is not kept.
 
 Programs that read the mouse, such as btop, get the clicks, drags, wheel, and pointer movement over their pane. Clicking an unfocused pane only focuses it. In a full-screen program that does not read the mouse, such as `less`, the wheel sends arrow keys.
 
