@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ func systemClipboardCopy(text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/pbcopy")
+	// pbcopy reads its input in the locale's encoding, and v always sends UTF-8.
+	cmd.Env = append(os.Environ(), "LC_ALL=en_US.UTF-8")
 	cmd.Stdin = strings.NewReader(text)
 	_ = cmd.Run()
 }
