@@ -22,6 +22,8 @@ go install laststance.io/v@latest
 
 Run `v` from the directory you want both shells to open in. If your shell cannot find `v`, add Go's binary directory to your `PATH` (`$GOBIN`, or `$(go env GOPATH)/bin` by default).
 
+Run `v --version` (or `v -v`) to see which version you have, and `v --help` (or `v -h`) for the controls.
+
 ## Controls
 
 While the terminal is split, click any pane to focus it, or press **Ctrl+G**, release it, then press one key. The bottom-left corner shows only `Ctrl+G` until you press it, then lists the keys you can press next. When one pane remains, its shell uses the full height. Press **Ctrl+G**, then `s`, to split it again.
@@ -51,4 +53,4 @@ Programs in a pane can also:
 
 ## Build
 
-From this directory on macOS, run `go build -o v .`, then `./v`. Run `./v --help` for the controls.
+From this directory on macOS, run `go build -o v .`, then `./v`.
