@@ -41,17 +41,18 @@ type pane struct {
 	mouseAny    bool
 	mouseSGR    bool
 	focusEvents bool
-	bell        bool   // the program rang the bell; handleOutput passes it on
-	clipboard   string // text the program copied, set by noteClipboard for handleOutput
-	askedColors bool   // the program asked for the host's colors; handleOutput asks the host again
-	title       string // the window title the program set; draw passes on the focused pane's
-	repeated    string // the character a REP sequence repeats, set by noteRepeat for finishStep
-	repeats     int    // how many copies finishStep still has to print
-	eraseAll    bool   // the program cleared the screen, set by noteErase for finishStep
-	cutWrap     bool   // the row above no longer goes on in the cursor's row, set by noteErase for finishStep
-	unfinished  []byte // the start of a UTF-8 character whose other bytes come with the next read
-	lastText    string // the last character of the last step; cellBeforeCursor needs it at the right edge
-	scrolledOff int    // how many lines have left the top of the screen; see topLine
+	bell        bool         // the program rang the bell; handleOutput passes it on
+	clipboard   string       // text the program copied, set by noteClipboard for handleOutput
+	askedColors bool         // the program asked for the host's colors; handleOutput asks the host again
+	title       string       // the window title the program set; draw passes on the focused pane's
+	repeated    string       // the character a REP sequence repeats, set by noteRepeat for finishStep
+	repeats     int          // how many copies finishStep still has to print
+	eraseAll    bool         // the program cleared the screen, set by noteErase for finishStep
+	cutWrap     bool         // the row above no longer goes on in the cursor's row, set by noteErase for finishStep
+	unfinished  []byte       // the start of a UTF-8 character whose other bytes come with the next read
+	sequence    *ansi.Parser // where output stands in an escape sequence, which cvt does not tell; see noteText
+	lastPrinted rune         // the character left of the cursor, or 0 when the cursor may have moved since
+	scrolledOff int          // how many lines have left the top of the screen; see topLine
 	stopped     chan struct{}
 	exited      chan struct{}
 	outputDone  chan struct{}
@@ -288,10 +289,7 @@ func (p *pane) write(output []byte) {
 		n := stepLength(output)
 		step := output[p.joinLast(output[:n]):n]
 		p.screen.Write(step)
-		p.lastText = ""
-		if r, size := utf8.DecodeLastRune(output[:n]); r >= ' ' {
-			p.lastText = string(output[n-size : n])
-		}
+		p.noteText(step)
 		p.finishStep()
 		output = output[n:]
 	}
@@ -300,6 +298,32 @@ func (p *pane) write(output []byte) {
 	if p.screen.ScrollbackLen() >= 2*historyLines {
 		p.screen.SetScrollbackSize(historyLines)
 		p.screen.SetScrollbackSize(historyLimit)
+	}
+}
+
+// noteText follows output through escape sequences to learn which character it printed last. A color
+// change or a window title keeps that character; whatever may move the cursor forgets it. write calls
+// it for every step.
+func (p *pane) noteText(step []byte) {
+	if p.sequence == nil {
+		p.sequence = ansi.NewParser()
+		p.sequence.SetDataSize(1) // only the state matters, not what a sequence holds
+	}
+	for len(step) > 0 {
+		before := p.sequence.State()
+		if r, size := utf8.DecodeRune(step); before == parser.GroundState && r >= ' ' && r != 0x7f && r != utf8.RuneError {
+			p.lastPrinted, step = r, step[size:]
+			continue
+		}
+		p.sequence.Advance(step[0])
+		if p.sequence.State() == parser.GroundState {
+			color := step[0] == 'm' && (before == parser.CsiEntryState || before == parser.CsiParamState)
+			titleEnd := before == parser.OscStringState || before == parser.EscapeState && step[0] == '\\'
+			if !color && !titleEnd {
+				p.lastPrinted = 0
+			}
+		}
+		step = step[1:]
 	}
 }
 
@@ -346,11 +370,15 @@ func isHalfWidthMark(b []byte) bool {
 // bytes of the step that took. write calls it for every step.
 func (p *pane) joinLast(step []byte) int {
 	// No combining mark comes before U+0300.
-	if step[0] < 0xcc || isHalfWidthMark(step) {
+	if step[0] < 0xcc || isHalfWidthMark(step) || p.lastPrinted == 0 {
+		return 0
+	}
+	// The last read may have ended inside a window title, whose text is not for the screen.
+	if p.sequence.State() != parser.GroundState {
 		return 0
 	}
 	x, cell := p.cellBeforeCursor()
-	if cell == nil || cell.Content == "" {
+	if cell == nil || !strings.HasSuffix(cell.Content, string(p.lastPrinted)) {
 		return 0
 	}
 	last := cell.Content
@@ -374,7 +402,7 @@ func (p *pane) cellBeforeCursor() (int, *uv.Cell) {
 		return x, p.screen.CellAt(x, at.Y)
 	}
 	// After a character at the right edge the cursor stays on it until the next one wraps.
-	if x, cell := start(at.X); p.lastText != "" && cell != nil && x+cell.Width >= p.screen.Width() && strings.HasSuffix(cell.Content, p.lastText) {
+	if x, cell := start(at.X); p.lastPrinted != 0 && cell != nil && x+cell.Width >= p.screen.Width() && strings.HasSuffix(cell.Content, string(p.lastPrinted)) {
 		return x, cell
 	}
 	return start(at.X - 1)

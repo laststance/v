@@ -21,7 +21,7 @@ type selection struct {
 	head   cellPoint
 	active bool
 	text   string // what the range held at the last motion, for finishLostDrag
-	copied string // what this drag last put on the clipboard
+	copied string // what this drag put on the clipboard, empty once something else is there
 }
 
 // panePoint clamps outer-screen coordinates to the pane's own cell grid.
@@ -178,8 +178,8 @@ func (m *mux) copyRestingDrag() {
 // copySelection copies the text of the current drag, unless the drag already put that text there.
 func (m *mux) copySelection(text string) {
 	if text != m.selection.copied {
-		m.selection.copied = text
 		m.copy(text)
+		m.selection.copied = text
 	}
 }
 
@@ -210,6 +210,9 @@ func (m *mux) finishLostDrag() {
 func (m *mux) copy(text string) {
 	if text == "" {
 		return
+	}
+	if m.selection != nil {
+		m.selection.copied = "" // copySelection sets it again when the text is its own
 	}
 	m.pendingOSC52 = text
 	m.dirty = true // the host gets its copy with the next frame, even on an idle screen

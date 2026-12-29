@@ -16,6 +16,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 func TestLastShellReclaimsTheControlsRowAfterCloseOrExit(t *testing.T) {
@@ -1697,6 +1698,24 @@ func TestHighlightIsCopiedOnceThePointerRests(t *testing.T) {
 	}
 }
 
+func TestDragIsCopiedAgainWhenAProgramCopiedInBetween(t *testing.T) {
+	// Arrange: the pointer rests in a drag, so its text is on the clipboard already.
+	m, left, right, copies := twoPanes(t, 20, 5)
+	m.handleOutput(paneEvent{pane: left, output: []byte("dragged text")})
+	var keys inputDecoder
+	keys.feed([]byte("\x1b[<0;1;1M\x1b[<32;7;1M"), false, m.handleInput)
+	m.copyRestingDrag()
+
+	// Act: a program in the other pane copies "program" with OSC 52, then the button comes up.
+	m.handleOutput(paneEvent{pane: right, output: []byte("\x1b]52;c;cHJvZ3JhbQ==\a")})
+	keys.feed([]byte("\x1b[<0;7;1m"), false, m.handleInput)
+
+	// Assert
+	if want := []string{"dragged", "program", "dragged"}; !slices.Equal(*copies, want) {
+		t.Errorf("copied %q, want %q", *copies, want)
+	}
+}
+
 func TestDragGoesOnWhenAnotherPaneClosesDuringIt(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -1808,39 +1827,49 @@ func TestPointerMovementReachesTheProgramUnderItWhenItAsksForIt(t *testing.T) {
 }
 
 func TestLatePressReachesTheProgramBeforeTheMotion(t *testing.T) {
-	// Arrange: a real pipe in place of the PTY, to see the separate writes.
-	reader, writer, err := os.Pipe()
+	// Arrange: a datagram socket in place of the PTY, where each read returns exactly one write.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
-	defer writer.Close()
+	program, terminal := os.NewFile(uintptr(fds[0]), "program"), os.NewFile(uintptr(fds[1]), "terminal")
+	defer program.Close()
+	defer terminal.Close()
+	// A write that never comes must fail the test, not hang it.
+	if err := unix.SetsockoptTimeval(fds[0], unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 5}); err != nil {
+		t.Fatal(err)
+	}
 	m, _, right, _ := twoPanes(t, 20, 5)
 	right.write([]byte("\x1b[?1002h\x1b[?1006h"))
-	right.master, right.stopped, right.wakeWriter = writer, make(chan struct{}), make(chan struct{}, 1)
+	right.master, right.stopped, right.wakeWriter = terminal, make(chan struct{}), make(chan struct{}, 1)
+	defer close(right.stopped)
 	var keys inputDecoder
 	keys.feed([]byte("\x1b[<0;25;3M\x1b[<32;28;3M\x1b[<0;28;3m"), false, m.handleInput)
-
-	// Act
-	go right.writeInput()
-	defer close(right.stopped)
 	read := func() string {
 		t.Helper()
-		reader.SetReadDeadline(time.Now().Add(5 * time.Second))
 		buf := make([]byte, 256)
-		n, err := reader.Read(buf)
+		n, err := unix.Read(fds[0], buf)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(buf[:n])
 	}
 
+	// Act
+	start := time.Now()
+	go right.writeInput()
+	first, second := read(), read()
+	took := time.Since(start)
+
 	// Assert
-	if got, want := read(), "\x1b[<0;4;3M"; got != want {
-		t.Errorf("first read holds %q, want only the press %q", got, want)
+	if want := "\x1b[<0;4;3M"; first != want {
+		t.Errorf("first write holds %q, want only the press %q", first, want)
 	}
-	if got, want := read(), "\x1b[<32;7;3M\x1b[<0;7;3m"; got != want {
-		t.Errorf("second read holds %q, want %q", got, want)
+	if want := "\x1b[<32;7;3M\x1b[<0;7;3m"; second != want {
+		t.Errorf("second write holds %q, want %q", second, want)
+	}
+	if took < latePressPause {
+		t.Errorf("the motion followed after %v, want at least %v", took, latePressPause)
 	}
 }
 
@@ -1910,6 +1939,7 @@ func TestCharactersSplitAcrossReadsStayWhole(t *testing.T) {
 		{name: "emoji family one part at a time", output: []string{"👨", "\u200d", "👩", "\u200d👧", "!"}, want: "👨\u200d👩\u200d👧!"},
 		{name: "flag in two reads", output: []string{"🇯", "🇵🇯🇵"}, want: "🇯🇵🇯🇵"},
 		{name: "accent after a letter in the last column", output: []string{"123456789e", "\u0301"}, want: "123456789e\u0301"},
+		{name: "accent after a color change", output: []string{"123456789e", "\x1b[31m", "\u0301"}, want: "123456789e\u0301"},
 		{name: "mark after a wide character in the last columns", output: []string{"12345678か", "\u3099"}, want: "12345678か\u3099"},
 	}
 	for _, tc := range cases {
@@ -1925,6 +1955,27 @@ func TestCharactersSplitAcrossReadsStayWhole(t *testing.T) {
 			// Assert
 			if got := strings.TrimRight(p.screen.String(), "\n"); got != tc.want {
 				t.Errorf("pane shows %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWindowTitleSplitBeforeAMarkStaysWhole(t *testing.T) {
+	for _, before := range []string{"", "か"} {
+		t.Run("title starts with "+before, func(t *testing.T) {
+			// Arrange: the screen ends with the same character as the first part of the title.
+			p := newProgramPane(t, 20, 2, 0)
+
+			// Act: the title goes on in the next read, which starts with a combining dakuten.
+			p.write([]byte("か\x1b]0;" + before))
+			p.write([]byte("\u3099 build\a"))
+
+			// Assert
+			if want := before + "\u3099 build"; p.title != want {
+				t.Errorf("title is %q, want %q", p.title, want)
+			}
+			if got := strings.TrimRight(p.screen.String(), " \n"); got != "か" {
+				t.Errorf("pane shows %q, want no part of the title", got)
 			}
 		})
 	}
